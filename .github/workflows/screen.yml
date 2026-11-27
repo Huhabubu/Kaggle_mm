@@ -1,0 +1,119 @@
+name: Stage D symbol screen (Binance USDC-M perps, Tardis free day, GitHub runners only)
+
+# Raw Tardis .csv.gz stays in $RUNNER_TEMP and is deleted per symbol; only small JSON reports are uploaded.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "screen/**"
+      - ".github/workflows/screen.yml"
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Tardis free day (first of a month)"
+        default: "2026-11-01"
+      symbols:
+        description: "optional JSON list of symbols overriding the Tardis list"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screen
+  cancel-in-progress: false
+
+env:
+  DAY: ${{ github.event.inputs.day || '2026-11-01' }}
+
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      symbols: ${{ steps.ls.outputs.symbols }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numpy pandas
+      - name: Unit tests
+        working-directory: screen
+        run: python test_symbol_screen.py
+      - id: ls
+        shell: bash
+        env:
+          OVERRIDE: ${{ github.event.inputs.symbols || '' }}
+        run: |
+          set -euo pipefail
+          python screen/symbol_screen.py --list --day "$DAY" | tee ls.txt
+          if [[ -n "$OVERRIDE" ]]; then echo "symbols=$OVERRIDE" >> "$GITHUB_OUTPUT"; else grep '^symbols=' ls.txt >> "$GITHUB_OUTPUT"; fi
+
+  screen:
+    needs: list
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        symbol: ${{ fromJson(needs.list.outputs.symbols) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numpy pandas
+      - name: Screen
+        env:
+          SYM: ${{ matrix.symbol }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u screen/symbol_screen.py --day "$DAY" --symbol "$SYM" --work "$RUNNER_TEMP/w" --out "out/$SYM.json"
+          rm -rf "$RUNNER_TEMP/w"
+          find out -type f ! -name '*.json' -delete
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-${{ matrix.symbol }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  aggregate:
+    needs: [list, screen]
+    if: always() && needs.list.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numpy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-*
+          path: all
+          merge-multiple: true
+      - name: Aggregate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python screen/symbol_screen.py --aggregate all --out summary.json | tee summary.md
+          { echo "## USDC-M perp screen $DAY (sorted by touch maker markout 1s)"; echo; cat summary.md; } >> "$GITHUB_STEP_SUMMARY"
+          cp summary.json summary.md all/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-summary
+          path: all/
+          retention-days: 30
