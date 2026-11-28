@@ -1,13 +1,13 @@
-"""Route A v3: Live-ready USDT-anchored GLFT with deadband + min-life requote throttle,
-inventory holding-time urgency, and realistic IOC stop-loss.
-
-Strictly causal replay on hftbacktest 2.4.4.
+"""Route A v4: USDT-anchored adaptive GLFT with:
+1. Fixed deadband + min-life cancel throttle (order_tick == want_tick never self-cancels).
+2. Strictly causal Trend Reduce-Only filter (5m/15m USDT momentum blocks counter-trend opening, 0 taker fee).
+3. Strictly causal Volatility-Spike Reduce-Only filter (1m vs 10m realized USDT vol ratio).
 """
 import math
 
 import numpy as np
 from numba import njit
-from hftbacktest import BUY, BUY_EVENT, GTC, GTX, LIMIT, SELL
+from hftbacktest import BUY, BUY_EVENT, GTX, LIMIT, SELL
 
 from glft_core import fit_intensity_from_counts, glft_coefficients, push_change, push_depth
 
@@ -22,7 +22,10 @@ MAX_BINS = 1000
 MIN_COUNT = 10
 MAX_HALF_BP = 80.0
 SPR_EMA_HALF_LIFE_S = 300.0
-SL_COOLDOWN_NS = 60_000_000_000
+SIG_HIST_LEN = 9001  # 900s (15 min) at 100ms clock
+STEPS_1M = 600
+STEPS_5M = 3000
+STEPS_15M = 9000
 
 DIAG_NAMES = (
     'decisions',
@@ -36,23 +39,29 @@ DIAG_NAMES = (
     'cancel_tighten_bid',
     'cancel_tighten_ask',
     'clamped_quotes',
-    'stop_loss_triggers',
+    'trend_block_bid',
+    'trend_block_ask',
+    'vol_spike_blocks',
 )
 
 
 @njit(cache=False)
-def should_cancel_v3(is_buy, order_tick, want_tick, fair_tick, allow,
+def should_cancel_v4(is_buy, order_tick, want_tick, res_tick, allow,
                      tol_threat_ticks, tol_safe_ticks, hard_min_dist_ticks,
                      age_ns, min_life_ns):
-    """Event-driven deadband + minimum order lifetime requote control.
+    """Deadband + min-life requote control with anti-churn invariant.
 
-    - Inventory limit or hard safety breach (< hard_min_dist from fair): cancel IMMEDIATELY (0ms).
-    - Non-emergency threat/tighten: cancel only if deviation > tol AND order age >= min_life_ns.
+    1. Not allowed (inventory cap or trend/vol Reduce-Only block): cancel immediately.
+    2. Already at exact desired price (order_tick == want_tick): NEVER cancel!
+    3. Hard safety guard relative to reservation price `res_tick`: cancel immediately (0ms).
+    4. Otherwise require age >= min_life_ns and deviation > tol_threat / tol_safe.
     """
     if not allow:
         return True, 1
+    if order_tick == want_tick:
+        return False, 0
     if is_buy:
-        if hard_min_dist_ticks > 0.0 and order_tick > fair_tick - hard_min_dist_ticks:
+        if hard_min_dist_ticks > 0.0 and order_tick > res_tick - hard_min_dist_ticks and order_tick > want_tick:
             return True, 1
         if age_ns < min_life_ns:
             return False, 0
@@ -63,7 +72,7 @@ def should_cancel_v3(is_buy, order_tick, want_tick, fair_tick, allow,
         if want_tick - order_tick > tol_safe_ticks:
             return True, 2
         return False, 0
-    if hard_min_dist_ticks > 0.0 and order_tick < fair_tick + hard_min_dist_ticks:
+    if hard_min_dist_ticks > 0.0 and order_tick < res_tick + hard_min_dist_ticks and order_tick < want_tick:
         return True, 1
     if age_ns < min_life_ns:
         return False, 0
@@ -74,6 +83,44 @@ def should_cancel_v3(is_buy, order_tick, want_tick, fair_tick, allow,
     if order_tick - want_tick > tol_safe_ticks:
         return True, 2
     return False, 0
+
+
+@njit(cache=False)
+def regime_permissions(q, max_units, trend_dir, vol_spike):
+    """Return (allow_bid, allow_ask, tighten_bid_unwind, tighten_ask_unwind).
+
+    trend_dir: -1 down-trend, 0 normal, +1 up-trend.
+    - Down-trend: block new longs (allow_bid only if q < 0); tighten ask if q > 0.
+    - Up-trend: block new shorts (allow_ask only if q > 0); tighten bid if q < 0.
+    - Vol-spike: pure Reduce-Only on both sides (only allow trades that reduce |q|).
+    """
+    allow_bid = q < max_units - 1e-9
+    allow_ask = q > -max_units + 1e-9
+    tight_bid = False
+    tight_ask = False
+
+    if vol_spike:
+        if q >= -1e-9:
+            allow_bid = False
+        if q <= 1e-9:
+            allow_ask = False
+        if q > 1e-9:
+            tight_ask = True
+        elif q < -1e-9:
+            tight_bid = True
+        return allow_bid, allow_ask, tight_bid, tight_ask
+
+    if trend_dir < 0:
+        if q >= -1e-9:
+            allow_bid = False
+        if q > 1e-9:
+            tight_ask = True
+    elif trend_dir > 0:
+        if q <= 1e-9:
+            allow_ask = False
+        if q < -1e-9:
+            tight_bid = True
+    return allow_bid, allow_ask, tight_bid, tight_ask
 
 
 @njit(cache=False)
@@ -105,33 +152,15 @@ def compute_quotes(fair_tick, q, half_bid_ticks, half_ask_ticks, skew_ticks,
 
 
 @njit(cache=False)
-def update_avg_entry(prev_pos, avg_px, side, qty, px):
-    """Maintain signed position average entry price for stop-loss monitoring."""
-    dq = side * qty
-    new_pos = prev_pos + dq
-    if abs(new_pos) < 1e-12:
-        return 0.0, 0.0
-    if prev_pos == 0.0 or (prev_pos * dq > 0.0):
-        # Opening or adding
-        new_avg = (abs(prev_pos) * avg_px + qty * px) / abs(new_pos)
-        return new_pos, new_avg
-    if prev_pos * new_pos > 0.0:
-        # Partial close: entry price unchanged
-        return new_pos, avg_px
-    # Flipped sign
-    return new_pos, px
-
-
-@njit(cache=False)
 def run_route_a_glft(
     hbt, max_steps, tick, lot, order_qty, max_units,
     sig_ts, sig_mid, sig_mp_dev, grid_ns, basis, bsigma,
     use_usdt_fair, w_mp, gamma, min_half_bp, k_spr, k_bsig,
     threat_frac, safe_frac, hard_frac, min_tol_threat, min_tol_safe,
-    min_life_ns, hold_urgency_s, stop_loss_bp, allow_inside_spread,
+    min_life_ns, thr_5m_bp, thr_15m_bp, vol_mult, allow_inside_spread,
     out_mid, out_eq, out_pos, fills, fits, diag,
 ):
-    """Event-driven Route A v3 replay."""
+    """Event-driven Route A v4 replay (strictly GTX passive, 0 taker fee)."""
     if hbt.elapse(0) != 0:
         raise ValueError('cannot initialise replay')
     t0 = hbt.current_timestamp
@@ -147,6 +176,19 @@ def run_route_a_glft(
     latest_mp_dev = 0.0
     alpha_spr = 1.0 - math.exp(-STEP_S * math.log(2.0) / SPR_EMA_HALF_LIFE_S)
     ema_half_spr = np.nan
+
+    # Causal ring buffer for 1m/5m/15m USDT returns and 1m realized vol
+    sig_ring = np.full(SIG_HIST_LEN, np.nan)
+    sig_r_idx = 0
+    sig_r_fill = 0
+    sq_ring_1m = np.zeros(STEPS_1M, np.float64)
+    sq_idx = 0
+    sq_fill = 0
+    sq_sum_1m = 0.0
+    prev_sig_sample = np.nan
+    sigma_1m_usdt = 0.0
+    trend_dir = 0
+    vol_spike = False
 
     depth_ring = np.zeros(WINDOW, np.int64)
     counts = np.zeros(MAX_BINS + 1, np.int64)
@@ -166,11 +208,6 @@ def run_route_a_glft(
     ask_oid = -1
     ask_leaves = 0.0
     ask_sub_ns = t0
-
-    tracked_pos = 0.0
-    pos_avg_px = 0.0
-    inv_since_ns = 0
-    sl_cooldown_until = 0
 
     n_fill = submits = cancels = n_sig_events = n_feed = n_resp = 0
     max_pos = 0.0
@@ -237,6 +274,45 @@ def run_route_a_glft(
             hbt.clear_last_trades(0)
             prev_mid = mid
 
+            # Update strictly causal USDT 1m/5m/15m return & 1m vol regime
+            if math.isfinite(latest_sig):
+                sig_ring[sig_r_idx] = latest_sig
+                if math.isfinite(prev_sig_sample):
+                    ds = (latest_sig - prev_sig_sample) / tick
+                    sq = ds * ds
+                    if sq_fill == STEPS_1M:
+                        sq_sum_1m -= sq_ring_1m[sq_idx]
+                    else:
+                        sq_fill += 1
+                    sq_ring_1m[sq_idx] = sq
+                    sq_sum_1m += sq
+                    sq_idx = (sq_idx + 1) % STEPS_1M
+                    if sq_fill >= 100 and sq_sum_1m > 0.0:
+                        sigma_1m_usdt = math.sqrt((sq_sum_1m / sq_fill) / STEP_S)
+                prev_sig_sample = latest_sig
+
+                td = 0
+                if thr_5m_bp > 0.0 and sig_r_fill >= STEPS_5M:
+                    p5 = sig_ring[(sig_r_idx - STEPS_5M) % SIG_HIST_LEN]
+                    if math.isfinite(p5) and p5 > 0.0:
+                        r5 = (latest_sig - p5) / p5 * 1e4
+                        if r5 >= thr_5m_bp:
+                            td = 1
+                        elif r5 <= -thr_5m_bp:
+                            td = -1
+                if td == 0 and thr_15m_bp > 0.0 and sig_r_fill >= STEPS_15M:
+                    p15 = sig_ring[(sig_r_idx - STEPS_15M) % SIG_HIST_LEN]
+                    if math.isfinite(p15) and p15 > 0.0:
+                        r15 = (latest_sig - p15) / p15 * 1e4
+                        if r15 >= thr_15m_bp:
+                            td = 1
+                        elif r15 <= -thr_15m_bp:
+                            td = -1
+                trend_dir = td
+                sig_r_idx = (sig_r_idx + 1) % SIG_HIST_LEN
+                if sig_r_fill < SIG_HIST_LEN - 1:
+                    sig_r_fill += 1
+
             if n_sample % REFIT_EVERY == 0 and d_fill >= MIN_FIT_STEPS:
                 a, k, ok = fit_intensity_from_counts(counts, d_fill * STEP_S, MIN_COUNT)
                 mean = s1 / c_fill
@@ -255,6 +331,8 @@ def run_route_a_glft(
                     fits[n_fit, 3] = half
                     fits[n_fit, 4] = skew
                     n_fit += 1
+
+            vol_spike = (vol_mult > 0.0 and sigma_slow > 0.0 and sigma_1m_usdt > vol_mult * sigma_slow)
 
             st = hbt.state_values(0)
             out_mid[n_sample] = mid * tick
@@ -295,86 +373,32 @@ def run_route_a_glft(
             if o.side == BUY:
                 prev_l = bid_leaves if o.order_id == bid_oid else o.qty
                 filled_now = prev_l - o.leaves_qty
-                if filled_now > 1e-12:
-                    if n_fill < fills.shape[0]:
-                        fills[n_fill, 0] = o.exch_timestamp
-                        fills[n_fill, 1] = 1.0
-                        fills[n_fill, 2] = o.exec_price
-                        fills[n_fill, 3] = filled_now
-                        fills[n_fill, 4] = mid_px
-                        fills[n_fill, 5] = usdt_fair_px
-                        n_fill += 1
-                    tracked_pos, pos_avg_px = update_avg_entry(tracked_pos, pos_avg_px, 1.0, filled_now, o.exec_price)
+                if filled_now > 1e-12 and n_fill < fills.shape[0]:
+                    fills[n_fill, 0] = o.exch_timestamp
+                    fills[n_fill, 1] = 1.0
+                    fills[n_fill, 2] = o.exec_price
+                    fills[n_fill, 3] = filled_now
+                    fills[n_fill, 4] = mid_px
+                    fills[n_fill, 5] = usdt_fair_px
+                    n_fill += 1
                 if o.order_id == bid_oid:
                     bid_leaves = o.leaves_qty
             elif o.side == SELL:
                 prev_l = ask_leaves if o.order_id == ask_oid else o.qty
                 filled_now = prev_l - o.leaves_qty
-                if filled_now > 1e-12:
-                    if n_fill < fills.shape[0]:
-                        fills[n_fill, 0] = o.exch_timestamp
-                        fills[n_fill, 1] = -1.0
-                        fills[n_fill, 2] = o.exec_price
-                        fills[n_fill, 3] = filled_now
-                        fills[n_fill, 4] = mid_px
-                        fills[n_fill, 5] = usdt_fair_px
-                        n_fill += 1
-                    tracked_pos, pos_avg_px = update_avg_entry(tracked_pos, pos_avg_px, -1.0, filled_now, o.exec_price)
+                if filled_now > 1e-12 and n_fill < fills.shape[0]:
+                    fills[n_fill, 0] = o.exch_timestamp
+                    fills[n_fill, 1] = -1.0
+                    fills[n_fill, 2] = o.exec_price
+                    fills[n_fill, 3] = filled_now
+                    fills[n_fill, 4] = mid_px
+                    fills[n_fill, 5] = usdt_fair_px
+                    n_fill += 1
                 if o.order_id == ask_oid:
                     ask_leaves = o.leaves_qty
         hbt.clear_inactive_orders(0)
 
-        # Sync holding timer with actual hbt position
-        if abs(pos) < 0.5 * lot:
-            inv_since_ns = 0
-            tracked_pos = 0.0
-            pos_avg_px = 0.0
-        elif inv_since_ns == 0:
-            inv_since_ns = now
-
         if now >= t_stop or n_sample <= WARMUP or not book_ok:
-            continue
-
-        # Hard stop-loss check (realistic IOC flatten + 60s cooldown)
-        if stop_loss_bp > 0.0 and abs(pos) >= 0.5 * order_qty and pos_avg_px > 0.0 and now >= sl_cooldown_until:
-            ref_px = usdt_fair_px if (use_usdt_fair and math.isfinite(usdt_fair_px)) else mid_px
-            if math.isfinite(ref_px):
-                sgn = 1.0 if pos > 0.0 else -1.0
-                unreal_bp = sgn * (ref_px - pos_avg_px) / pos_avg_px * 1e4
-                if unreal_bp <= -stop_loss_bp:
-                    values = hbt.orders(0).values()
-                    while values.has_next():
-                        o = values.get()
-                        if o.cancellable:
-                            hbt.cancel(0, o.order_id, False)
-                            cancels += 1
-                    close_qty = round(abs(pos) / lot) * lot
-                    if close_qty >= lot:
-                        if pos > 0.0:
-                            px_t = max(bb - 10, 1)
-                            hbt.submit_sell_order(0, oid, px_t * tick, close_qty, GTC, LIMIT, False)
-                            ask_oid = oid
-                            ask_leaves = close_qty
-                            ask_sub_ns = now
-                        else:
-                            px_t = ba + 10
-                            hbt.submit_buy_order(0, oid, px_t * tick, close_qty, GTC, LIMIT, False)
-                            bid_oid = oid
-                            bid_leaves = close_qty
-                            bid_sub_ns = now
-                        oid += 1
-                        submits += 1
-                        diag[11] += 1
-                        sl_cooldown_until = now + SL_COOLDOWN_NS
-                    continue
-
-        if now < sl_cooldown_until:
-            values = hbt.orders(0).values()
-            while values.has_next():
-                o = values.get()
-                if o.cancellable:
-                    hbt.cancel(0, o.order_id, False)
-                    cancels += 1
             continue
 
         mid = (bb + ba) / 2.0
@@ -419,30 +443,34 @@ def run_route_a_glft(
         if base_half > max_half_ticks:
             base_half = max_half_ticks
 
-        # Holding-time urgency ramps unwind skew smoothly when inventory sits too long
-        eff_skew = cur_skew
-        if hold_urgency_s > 0.0 and inv_since_ns > 0 and now > inv_since_ns:
-            held_s = (now - inv_since_ns) * 1e-9
-            mult = 1.0 + held_s / hold_urgency_s
-            if mult > 3.0:
-                mult = 3.0
-            eff_skew = cur_skew * mult
-
         q = pos / order_qty
+        allow_bid, allow_ask, tight_bid, tight_ask = regime_permissions(
+            q, max_units, trend_dir if (thr_5m_bp > 0.0 or thr_15m_bp > 0.0) else 0, vol_spike
+        )
+        if not allow_bid and q < max_units - 1e-9:
+            diag[11] += 1
+        if not allow_ask and q > -max_units + 1e-9:
+            diag[12] += 1
+        if vol_spike:
+            diag[13] += 1
+
+        half_bid = 0.5 * base_half if tight_bid else base_half
+        half_ask = 0.5 * base_half if tight_ask else base_half
         want_bid, want_ask, clamped = compute_quotes(
-            fair_tick, q, base_half, base_half, eff_skew, bb, ba, allow_inside_spread
+            fair_tick, q, half_bid, half_ask, cur_skew, bb, ba, allow_inside_spread
         )
         diag[10] += clamped
+        if want_bid <= 0:
+            allow_bid = False
 
+        res_tick = fair_tick - cur_skew * q
         tol_threat = max(min_tol_threat, int(math.floor(threat_frac * base_half)))
         tol_safe = max(min_tol_safe, int(math.floor(safe_frac * base_half)))
-        hard_min = hard_frac * base_half
+        hard_min_b = hard_frac * half_bid
+        hard_min_a = hard_frac * half_ask
 
-        allow_bid = q < max_units - 1e-9 and want_bid > 0
-        allow_ask = q > -max_units + 1e-9
         has_bid = False
         has_ask = False
-
         values = hbt.orders(0).values()
         while values.has_next():
             o = values.get()
@@ -450,9 +478,9 @@ def run_route_a_glft(
                 has_bid = True
                 if o.cancellable:
                     age = now - bid_sub_ns if o.order_id == bid_oid else min_life_ns
-                    do_c, reason = should_cancel_v3(
-                        True, o.price_tick, want_bid, fair_tick, allow_bid,
-                        tol_threat, tol_safe, hard_min, age, min_life_ns
+                    do_c, reason = should_cancel_v4(
+                        True, o.price_tick, want_bid, res_tick, allow_bid,
+                        tol_threat, tol_safe, hard_min_b, age, min_life_ns
                     )
                     if do_c:
                         hbt.cancel(0, o.order_id, False)
@@ -464,9 +492,9 @@ def run_route_a_glft(
                 has_ask = True
                 if o.cancellable:
                     age = now - ask_sub_ns if o.order_id == ask_oid else min_life_ns
-                    do_c, reason = should_cancel_v3(
-                        False, o.price_tick, want_ask, fair_tick, allow_ask,
-                        tol_threat, tol_safe, hard_min, age, min_life_ns
+                    do_c, reason = should_cancel_v4(
+                        False, o.price_tick, want_ask, res_tick, allow_ask,
+                        tol_threat, tol_safe, hard_min_a, age, min_life_ns
                     )
                     if do_c:
                         hbt.cancel(0, o.order_id, False)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route A v3: 11-month full-2026 stress test (HBAR/LTC/BIO) with low cxl/fill, stop-loss, and regime breakdown."""
+"""Route A v4: Full-year 2026 (11-month) test of Trend Reduce-Only + Vol-Spike Reduce-Only (0 taker fee)."""
 import argparse
 import json
 import math
@@ -37,16 +37,26 @@ KNOWN_LOTS = {
 
 # (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
 #  threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
-#  hold_urg_s, stop_loss_bp, allow_inside, latency_ns, sig_mode, ex_mode)
+#  thr_5m_bp, thr_15m_bp, vol_mult, allow_inside, latency_ns, sig_mode, ex_mode)
 ARMS = (
-    ('glft_base',         False, 0.0, 0.05, 0.0, 0.0, 0.0, 0.00, 0.00, 0.00, 0, 0, 0.0,   0.0,  0.0, False, 1_000_000, 'live',       'power_nopartial'),
-    ('v3_live_2s',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.45, 0.50, 1, 2, 2.0,   0.0,  0.0, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v3_live_5s',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,   0.0,  0.0, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v3_live_5s_risk',   True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v3_strict_partial', True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'live',       'strict_partial'),
-    ('v3_strict_lag5ms',  True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  2_000_000, 'lag5ms',     'power_partial'),
-    ('v3_placebo_60s',    True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'placebo60s', 'power_nopartial'),
+    ('glft_base',         False, 0.0, 0.05, 0.0, 0.0, 0.0, 0.00, 0.00, 0.00, 0, 0, 0.0,   0.0,   0.0, 0.0, False, 1_000_000, 'live',   'power_nopartial'),
+    ('v4_clean_5s',       True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,   0.0,   0.0, 0.0, True,  1_000_000, 'live',   'power_nopartial'),
+    ('v4_trend_50_100',   True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,  50.0, 100.0, 0.0, True,  1_000_000, 'live',   'power_nopartial'),
+    ('v4_trend_80_150',   True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,  80.0, 150.0, 0.0, True,  1_000_000, 'live',   'power_nopartial'),
+    ('v4_trend_vol',      True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,  80.0, 150.0, 2.2, True,  1_000_000, 'live',   'power_nopartial'),
+    ('v4_strict_partial', True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,  80.0, 150.0, 2.2, True,  1_000_000, 'live',   'strict_partial'),
+    ('v4_strict_lag5ms',  True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,  80.0, 150.0, 2.2, True,  2_000_000, 'lag5ms', 'power_partial'),
 )
+
+
+def extract_with_retry(kind, day, end_us, target, exchange, symbol, tries=3):
+    for attempt in range(tries):
+        try:
+            return extract_window(kind, day, end_us, target, max_rows=MAX_ROWS, exchange=exchange, symbol=symbol)
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(10 * (attempt + 1))
 
 
 def infer_tick(prices):
@@ -177,7 +187,7 @@ def summarize_arm(res, arm_cfg, order_qty, mid, eq, pos, fills, fits, diag):
     end_mid = float(mid[-1]) if steps else float('nan')
     end_pos = float(pos[-1]) if steps else 0.0
     pnl_bp = (pnl / float(turnover) * 1e4) if turnover > 0 else None
-    realized, unrealized, fifo_net_q = fifo_pnl_split(f, end_mid)
+    realized, unrealized, _ = fifo_pnl_split(f, end_mid)
     rec_pnl_err = abs((realized + unrealized - float(fee)) - pnl) if math.isfinite(pnl) else None
 
     mean_abs_pos = float(np.nanmean(np.abs(pos[WARMUP:]))) if steps > WARMUP else None
@@ -190,6 +200,7 @@ def summarize_arm(res, arm_cfg, order_qty, mid, eq, pos, fills, fits, diag):
         e2 = np.nan_to_num(eq, nan=0.0)
         max_dd = float(np.max(np.maximum.accumulate(e2) - e2))
 
+    decs = max(int(diag[0]), 1)
     return {
         'arm': arm_cfg[0], 'status': 'ok',
         'pnl_usdc': pnl, 'fifo_realized_usdc': realized, 'fifo_unrealized_usdc': unrealized,
@@ -202,7 +213,8 @@ def summarize_arm(res, arm_cfg, order_qty, mid, eq, pos, fills, fits, diag):
         'max_abs_pos_units': float(max_pos) / order_qty,
         'end_pos_units': end_pos / order_qty,
         'max_drawdown_usdc': max_dd,
-        'stop_loss_triggers': int(diag[11]),
+        'blocked_frac_pct': round((int(diag[11]) + int(diag[12])) / (2.0 * decs) * 100.0, 1),
+        'vol_spike_pct': round(int(diag[13]) / decs * 100.0, 1),
         'reconcile_pnl_err': round(rec_pnl_err, 4) if rec_pnl_err is not None else None,
         'markout': markout_table(f, mid, steps, t0),
     }
@@ -218,7 +230,7 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         raise ValueError('Tardis free day must be the first of a month')
     start_us = int(day0.timestamp()) * 1_000_000
     end_us = start_us + int(hours * 3600) * 1_000_000
-    report = {'status': 'started', 'task': 'route_a_v3', 'symbol': symbol,
+    report = {'status': 'started', 'task': 'route_a_v4', 'symbol': symbol,
               'signal': signal, 'day': day, 'hours': hours, 'exchange': EXCHANGE, 'variants': {}}
 
     def save():
@@ -232,12 +244,10 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         paths, counts = {}, {}
         for kind in SCHEMAS:
             paths[kind] = work / f'{symbol}_{kind}.csv'
-            counts[kind] = extract_window(kind, day, end_us, paths[kind], max_rows=MAX_ROWS,
-                                          exchange=EXCHANGE, symbol=symbol)
+            counts[kind] = extract_with_retry(kind, day, end_us, paths[kind], EXCHANGE, symbol)
             print('DOWNLOADED', symbol, kind, counts[kind]['rows'], flush=True)
         sig_bbo = work / f'{signal}_book_ticker.csv'
-        sig_cnt = extract_window('book_ticker', day, end_us, sig_bbo, max_rows=MAX_ROWS,
-                                 exchange=EXCHANGE, symbol=signal)
+        sig_cnt = extract_with_retry('book_ticker', day, end_us, sig_bbo, EXCHANGE, signal)
         print('DOWNLOADED', signal, 'book_ticker', sig_cnt['rows'], flush=True)
 
         sig_ts_raw, _, _, _, _, sig_mid, sig_mp_dev, _ = read_bbo_full(sig_bbo)
@@ -263,10 +273,7 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         sig_mp_dev = np.ascontiguousarray(sig_mp_dev, np.float64)
         sig_ts_live = np.ascontiguousarray(sig_ts_raw + SIGNAL_EXTRA_NS, np.int64)
         sig_ts_lag5 = np.ascontiguousarray(sig_ts_raw + 5_000_000, np.int64)
-        sig_ts_plc = np.ascontiguousarray(sig_ts_raw + 60 * NS, np.int64)
-
         grid_live, basis_live, bsig_live, _ = basis_grid_safe(sig_ts_live, sig_mid, tgt_ts, tgt_mid)
-        grid_plc, basis_plc, bsig_plc, _ = basis_grid_safe(sig_ts_plc, sig_mid, tgt_ts, tgt_mid)
         del tgt_ts, tgt_bid, tgt_ask, tgt_bq, tgt_aq, tgt_mid, sig_ts_raw
 
         conv_start = min([start_us] + [int(c['first_local_us']) for c in counts.values()
@@ -283,13 +290,9 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         for arm in ARMS:
             (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
              threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
-             hold_urg_s, sl_bp, allow_inside, latency_ns, sig_mode, ex_mode) = arm
+             thr_5m, thr_15m, vol_mult, allow_inside, latency_ns, sig_mode, ex_mode) = arm
 
-            sts, gr, bs, bsg = (
-                (sig_ts_live, grid_live, basis_live, bsig_live) if sig_mode == 'live' else
-                (sig_ts_lag5, grid_live, basis_live, bsig_live) if sig_mode == 'lag5ms' else
-                (sig_ts_plc, grid_plc, basis_plc, bsig_plc)
-            )
+            sts = sig_ts_live if sig_mode == 'live' else sig_ts_lag5
             asset = (
                 BacktestAsset().data(part_strs).linear_asset(1.0)
                 .constant_order_latency(latency_ns, latency_ns)
@@ -315,10 +318,10 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
             try:
                 res = run_route_a_glft(
                     hbt, max_steps, tick, lot, order_qty, MAX_UNITS,
-                    sts, sig_mid, sig_mp_dev, gr, bs, bsg,
+                    sts, sig_mid, sig_mp_dev, grid_live, basis_live, bsig_live,
                     use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
                     threat_f, safe_f, hard_f, min_tol_t, min_tol_s,
-                    int(min_life_s * 1e9), hold_urg_s, sl_bp, allow_inside,
+                    int(min_life_s * 1e9), thr_5m, thr_15m, vol_mult, allow_inside,
                     mid_arr, eq_arr, pos_arr, fills_arr, fits_arr, diag_arr,
                 )
                 v = summarize_arm(res, arm, order_qty, mid_arr, eq_arr, pos_arr, fills_arr, fits_arr, diag_arr)
@@ -326,8 +329,7 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
                 report['variants'][name] = v
                 print(f'ARM {name:18s} | pnl={v["pnl_usdc"]:+7.2f} bp={v["pnl_bp"] or 0:+6.2f} '
                       f'fills={v["fills"]:4d} cxl/f={v["cancel_to_fill"] or 0:5.1f} '
-                      f'hold={v["avg_hold_s"] or 0:4.0f}s sl={v["stop_loss_triggers"]:2d} '
-                      f'dd=${v["max_drawdown_usdc"] or 0:5.2f} {v["runtime_s"]:.1f}s', flush=True)
+                      f'blk={v["blocked_frac_pct"]:4.1f}% dd=${v["max_drawdown_usdc"] or 0:5.2f} {v["runtime_s"]:.1f}s', flush=True)
             except Exception as aexc:
                 report['variants'][name] = {'arm': name, 'status': 'error', 'error': f'{type(aexc).__name__}: {aexc}'}
                 print(f'ARM {name:18s} | ERROR: {aexc}', flush=True)
@@ -359,7 +361,7 @@ def aggregate_reports(root_dir, out_json):
         if p.name == 'summary.json':
             continue
         r = json.loads(p.read_text(encoding='utf-8'))
-        if r.get('task') == 'route_a_v3':
+        if r.get('task') == 'route_a_v4':
             reports.append(r)
 
     rows, grouped = [], defaultdict(list)
@@ -378,12 +380,12 @@ def aggregate_reports(root_dir, out_json):
                 'symbol': sym, 'day': day, 'arm': arm_name, 'status': 'ok',
                 'day_ret_pct': sp.get('day_ret_pct', 0.0), 'day_amp_pct': sp.get('day_amp_pct', 0.0),
                 'pnl_usdc': v.get('pnl_usdc'), 'realized_usdc': v.get('fifo_realized_usdc'),
-                'pnl_bp': v.get('pnl_bp'), 'taker_fee': v.get('taker_fee_usdc'),
-                'fills': v.get('fills'), 'turnover_k': (v.get('turnover_usdc') or 0.0) / 1e3,
+                'pnl_bp': v.get('pnl_bp'), 'fills': v.get('fills'),
+                'turnover_k': (v.get('turnover_usdc') or 0.0) / 1e3,
                 'cxl_fill': v.get('cancel_to_fill'), 'hold_s': v.get('avg_hold_s'),
-                'max_dd': v.get('max_drawdown_usdc'), 'sl': v.get('stop_loss_triggers', 0),
+                'max_dd': v.get('max_drawdown_usdc'),
+                'blk_pct': v.get('blocked_frac_pct'), 'vol_pct': v.get('vol_spike_pct'),
                 'mk_1s': (mk.get('1s') or {}).get('qty_weighted_bp'),
-                'mk_60s': (mk.get('60s') or {}).get('qty_weighted_bp'),
                 'mk_5m': (mk.get('5m') or {}).get('qty_weighted_bp'),
             }
             rows.append(row)
@@ -398,43 +400,40 @@ def aggregate_reports(root_dir, out_json):
         tot_pnl = sum(x['pnl_usdc'] for x in lst if x.get('pnl_usdc') is not None)
         tot_turn = sum(x['turnover_k'] for x in lst if x.get('turnover_k') is not None)
         pos_days = sum(1 for x in lst if (x.get('pnl_usdc') or 0) > 0)
-        worst_day = min(x['pnl_usdc'] for x in lst)
-        best_day = max(x['pnl_usdc'] for x in lst)
         trend_lst = [x for x in lst if abs(x.get('day_ret_pct', 0)) >= 3.0 or x.get('day_amp_pct', 0) >= 6.0]
         chop_lst = [x for x in lst if x not in trend_lst]
-        trend_pnl = sum(x['pnl_usdc'] for x in trend_lst) if trend_lst else None
-        chop_pnl = sum(x['pnl_usdc'] for x in chop_lst) if chop_lst else None
         agg.append({
             'symbol': sym, 'arm': arm, 'pos_days': f'{pos_days}/{len(lst)}',
             'total_pnl': tot_pnl, 'avg_pnl': tot_pnl / len(lst),
             'w_bp': (tot_pnl / (tot_turn * 1e3) * 1e4) if tot_turn > 0 else None,
-            'worst_day': worst_day, 'best_day': best_day,
-            'trend_days': len(trend_lst), 'trend_pnl': trend_pnl, 'chop_pnl': chop_pnl,
+            'worst_day': min(x['pnl_usdc'] for x in lst),
+            'trend_days': len(trend_lst),
+            'trend_pnl': sum(x['pnl_usdc'] for x in trend_lst) if trend_lst else None,
+            'chop_pnl': sum(x['pnl_usdc'] for x in chop_lst) if chop_lst else None,
             'fills_d': avg('fills'), 'cxl_fill': avg('cxl_fill'), 'hold_s': avg('hold_s'),
-            'sl_d': avg('sl'), 'mk_1s': avg('mk_1s'), 'mk_5m': avg('mk_5m'),
-            'max_dd_worst': max(x['max_dd'] or 0.0 for x in lst),
+            'blk_pct': avg('blk_pct'), 'mk_1s': avg('mk_1s'), 'mk_5m': avg('mk_5m'),
+            'worst_dd': max(x['max_dd'] or 0.0 for x in lst),
         })
 
     out_json.write_text(json.dumps({'aggregate': agg, 'runs': rows}, indent=2), encoding='utf-8')
     lines = [
-        '## Route A v3: Full-Year 2026 (11-Month) Stress Test Summary (0% Maker Fee, $100/order)', '',
-        '| symbol | arm | +/n | totalPnL | avg/d | w-bp | worstDay | bestDay | trendPnL (n) | chopPnL | fills/d | **cxl/fill** | hold(s) | sl/d | mk1s | mk5m | worstDD |',
-        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+        '## Route A v4: Full-Year 2026 Trend Reduce-Only + Vol-Spike Filter (0% Maker Fee, 0 Taker Fee)', '',
+        '| symbol | arm | +/n | totalPnL | avg/d | w-bp | worstDay | trendPnL (n) | chopPnL | fills/d | **cxl/fill** | blk% | hold(s) | mk1s | mk5m | worstDD |',
+        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for a in agg:
         lines.append(
             f"| {a['symbol']} | {a['arm']} | {a['pos_days']} | {_fmt(a['total_pnl'], '{:+.2f}')} | "
             f"{_fmt(a['avg_pnl'], '{:+.2f}')} | {_fmt(a['w_bp'], '{:+.2f}')} | "
-            f"{_fmt(a['worst_day'], '{:+.2f}')} | {_fmt(a['best_day'], '{:+.2f}')} | "
-            f"{_fmt(a['trend_pnl'], '{:+.2f}')} ({a['trend_days']}) | {_fmt(a['chop_pnl'], '{:+.2f}')} | "
-            f"{_fmt(a['fills_d'], '{:.0f}')} | {_fmt(a['cxl_fill'], '{:.1f}')} | "
-            f"{_fmt(a['hold_s'], '{:.0f}')} | {_fmt(a['sl_d'], '{:.1f}')} | "
-            f"{_fmt(a['mk_1s'], '{:+.2f}')} | {_fmt(a['mk_5m'], '{:+.2f}')} | {_fmt(a['max_dd_worst'], '{:.2f}')} |"
+            f"{_fmt(a['worst_day'], '{:+.2f}')} | {_fmt(a['trend_pnl'], '{:+.2f}')} ({a['trend_days']}) | "
+            f"{_fmt(a['chop_pnl'], '{:+.2f}')} | {_fmt(a['fills_d'], '{:.0f}')} | "
+            f"{_fmt(a['cxl_fill'], '{:.1f}')} | {_fmt(a['blk_pct'], '{:.1f}')}% | "
+            f"{_fmt(a['hold_s'], '{:.0f}')} | {_fmt(a['mk_1s'], '{:+.2f}')} | "
+            f"{_fmt(a['mk_5m'], '{:+.2f}')} | {_fmt(a['worst_dd'], '{:.2f}')} |"
         )
-    # Per-day breakdown for key live arm v3_live_5s_risk and v3_live_5s
     lines.extend([
-        '', '### Monthly Breakdown (`v3_live_5s` vs `v3_live_5s_risk` vs `v3_strict_partial` vs `v3_placebo_60s`)', '',
-        '| symbol | day | ret% | amp% | glft_base | v3_live_5s | cxl/f(5s) | v3_live_5s_risk | sl | strict_partial | placebo_60s |',
+        '', '### Monthly Breakdown (`v4_clean_5s` vs `v4_trend_50_100` vs `v4_trend_80_150` vs `v4_trend_vol` vs `v4_strict_partial`)', '',
+        '| symbol | day | ret% | amp% | clean_5s | cxl/f | trend_50_100 | trend_80_150 | trend_vol | strict_part | lag5ms |',
         '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ])
     by_sd = defaultdict(dict)
@@ -446,12 +445,11 @@ def aggregate_reports(root_dir, out_json):
         ref = next(iter(d.values()))
         def gp(k):
             return _fmt(d[k]['pnl_usdc'], '{:+.2f}') if k in d else 'ERR'
-        cxl5 = _fmt(d['v3_live_5s']['cxl_fill'], '{:.1f}') if 'v3_live_5s' in d else '-'
-        slr = str(d['v3_live_5s_risk']['sl']) if 'v3_live_5s_risk' in d else '-'
+        cxl = _fmt(d['v4_trend_vol']['cxl_fill'], '{:.1f}') if 'v4_trend_vol' in d else '-'
         lines.append(
             f"| {sym} | {day} | {ref['day_ret_pct']:+.1f}% | {ref['day_amp_pct']:.1f}% | "
-            f"{gp('glft_base')} | {gp('v3_live_5s')} | {cxl5} | {gp('v3_live_5s_risk')} | {slr} | "
-            f"{gp('v3_strict_partial')} | {gp('v3_placebo_60s')} |"
+            f"{gp('v4_clean_5s')} | {cxl} | {gp('v4_trend_50_100')} | {gp('v4_trend_80_150')} | "
+            f"{gp('v4_trend_vol')} | {gp('v4_strict_partial')} | {gp('v4_strict_lag5ms')} |"
         )
     return '\n'.join(lines)
 
@@ -462,7 +460,7 @@ def main():
     ap.add_argument('--day', default='2026-11-01')
     ap.add_argument('--hours', type=float, default=24.0)
     ap.add_argument('--chunk-minutes', type=int, default=180)
-    ap.add_argument('--work', type=Path, default=Path('/tmp/kmm_route_a_v3'))
+    ap.add_argument('--work', type=Path, default=Path('/tmp/kmm_route_a_v4'))
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--aggregate', type=Path)
     args = ap.parse_args()

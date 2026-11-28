@@ -1,4 +1,4 @@
-name: Route A v3 Full-Year 2026 Stress Test (HBAR/LTC/BIO x 11 months)
+name: Route A v4 Trend Reduce-Only + Vol Filter (HBAR/LTC/BIO x 11 months)
 
 on:
   push:
@@ -98,7 +98,7 @@ jobs:
             --day "${{ matrix.day }}" \
             --hours "$HOURS" \
             --chunk-minutes 180 \
-            --work "$RUNNER_TEMP/route_a_v3" \
+            --work "$RUNNER_TEMP/route_a_v4" \
             --out "out/${{ matrix.symbol }}_${{ matrix.day }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
