@@ -7,7 +7,7 @@ import math
 
 import numpy as np
 from numba import njit
-from hftbacktest import BUY, BUY_EVENT, GTX, IOC, LIMIT, SELL
+from hftbacktest import BUY, BUY_EVENT, GTC, GTX, LIMIT, SELL
 
 from glft_core import fit_intensity_from_counts, glft_coefficients, push_change, push_depth
 
@@ -352,13 +352,13 @@ def run_route_a_glft(
                     if close_qty >= lot:
                         if pos > 0.0:
                             px_t = max(bb - 10, 1)
-                            hbt.submit_sell_order(0, oid, px_t * tick, close_qty, IOC, LIMIT, False)
+                            hbt.submit_sell_order(0, oid, px_t * tick, close_qty, GTC, LIMIT, False)
                             ask_oid = oid
                             ask_leaves = close_qty
                             ask_sub_ns = now
                         else:
                             px_t = ba + 10
-                            hbt.submit_buy_order(0, oid, px_t * tick, close_qty, IOC, LIMIT, False)
+                            hbt.submit_buy_order(0, oid, px_t * tick, close_qty, GTC, LIMIT, False)
                             bid_oid = oid
                             bid_leaves = close_qty
                             bid_sub_ns = now
