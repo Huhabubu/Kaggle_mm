@@ -1,4 +1,4 @@
-name: Route A v2 USDT-anchored adaptive GLFT + hostile audits (10 symbols x 3 months)
+name: Route A v3 Full-Year 2026 Stress Test (HBAR/LTC/BIO x 11 months)
 
 on:
   push:
@@ -10,10 +10,10 @@ on:
     inputs:
       symbols:
         description: 'JSON list of USDC symbols'
-        default: '["HBARUSDC","LTCUSDC","BIOUSDC","NEARUSDC","ORDIUSDC","AVAXUSDC","1000SHIBUSDC","1000BONKUSDC","UNIUSDC","AAVEUSDC"]'
+        default: '["HBARUSDC","LTCUSDC","BIOUSDC"]'
       days:
         description: 'JSON list of Tardis free days (1st of month)'
-        default: '["2026-09-01","2026-10-01","2026-11-01"]'
+        default: '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]'
       hours:
         description: 'Replay hours per day'
         default: '24'
@@ -57,8 +57,8 @@ jobs:
       - id: cfg
         shell: bash
         env:
-          IN_SYMS: ${{ github.event.inputs.symbols || '["HBARUSDC","LTCUSDC","BIOUSDC","NEARUSDC","ORDIUSDC","AVAXUSDC","1000SHIBUSDC","1000BONKUSDC","UNIUSDC","AAVEUSDC"]' }}
-          IN_DAYS: ${{ github.event.inputs.days || '["2026-09-01","2026-10-01","2026-11-01"]' }}
+          IN_SYMS: ${{ github.event.inputs.symbols || '["HBARUSDC","LTCUSDC","BIOUSDC"]' }}
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]' }}
         run: |
           echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
           echo "days=$IN_DAYS" >> "$GITHUB_OUTPUT"
@@ -98,7 +98,7 @@ jobs:
             --day "${{ matrix.day }}" \
             --hours "$HOURS" \
             --chunk-minutes 180 \
-            --work "$RUNNER_TEMP/route_a_v2" \
+            --work "$RUNNER_TEMP/route_a_v3" \
             --out "out/${{ matrix.symbol }}_${{ matrix.day }}.json"
       - uses: actions/upload-artifact@v4
         if: always()

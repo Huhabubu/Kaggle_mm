@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route A v2: 10-symbol 3-month L2 backtest + hostile forensic audits (partial fill, lag stress, 60s placebo)."""
+"""Route A v3: 11-month full-2026 stress test (HBAR/LTC/BIO) with low cxl/fill, stop-loss, and regime breakdown."""
 import argparse
 import json
 import math
@@ -32,26 +32,20 @@ FEE_SCENARIOS_BP = (-0.5, 0.0, 0.5, 1.0, 2.0)
 
 KNOWN_LOTS = {
     'BIOUSDC': 1.0, 'HBARUSDC': 1.0, 'ORDIUSDC': 0.1, 'LTCUSDC': 0.001,
-    'NEARUSDC': 1.0, 'AVAXUSDC': 0.01, 'ARBUSDC': 0.1, 'BOMEUSDC': 1.0,
-    '1000BONKUSDC': 1.0, '1000SHIBUSDC': 1.0, 'PNUTUSDC': 1.0, 'UNIUSDC': 1.0,
-    'AAVEUSDC': 0.1, 'ETHUSDC': 0.001, 'BTCUSDC': 0.001, 'SOLUSDC': 0.01,
-    'XRPUSDC': 0.1, 'ADAUSDC': 1.0,
+    'NEARUSDC': 1.0, 'AVAXUSDC': 0.01, '1000BONKUSDC': 1.0, '1000SHIBUSDC': 1.0,
 }
 
-# (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig, threat_f, safe_f, hard_f,
-#  allow_inside, latency_ns, sig_mode, exchange_mode)
-# sig_mode: 'live' (+1ns), 'lag5ms' (+5ms), 'placebo60s' (+60s shifted USDT + recomputed basis)
-# exchange_mode: 'power_nopartial' (power_prob(2.0)+no_partial), 'strict_partial' (risk_adverse+partial_fill),
-#                'power_partial' (power_prob(2.0)+partial_fill)
+# (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
+#  threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
+#  hold_urg_s, stop_loss_bp, allow_inside, latency_ns, sig_mode, ex_mode)
 ARMS = (
-    ('glft_base',            False, 0.0, 0.05, 0.0, 0.0, 0.0, 0.00, 0.00, 0.00, False, 1_000_000, 'live',       'power_nopartial'),
-    ('v2_adapt_k2p5',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.40, 0.50, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v2_adapt_k3p5',        True,  0.5, 0.01, 3.5, 3.5, 4.5, 0.25, 0.40, 0.50, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v2_band_tight',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.15, 0.25, 0.60, True,  1_000_000, 'live',       'power_nopartial'),
-    ('v2_band_wide',         True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.35, 0.60, 0.45, True,  1_000_000, 'live',       'power_nopartial'),
-    ('AUDIT_partial_strict', True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.40, 0.50, True,  1_000_000, 'live',       'strict_partial'),
-    ('AUDIT_lag5ms',         True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.40, 0.50, True,  2_000_000, 'lag5ms',     'power_partial'),
-    ('AUDIT_placebo_60s',    True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.40, 0.50, True,  1_000_000, 'placebo60s', 'power_nopartial'),
+    ('glft_base',         False, 0.0, 0.05, 0.0, 0.0, 0.0, 0.00, 0.00, 0.00, 0, 0, 0.0,   0.0,  0.0, False, 1_000_000, 'live',       'power_nopartial'),
+    ('v3_live_2s',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.25, 0.45, 0.50, 1, 2, 2.0,   0.0,  0.0, True,  1_000_000, 'live',       'power_nopartial'),
+    ('v3_live_5s',        True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0,   0.0,  0.0, True,  1_000_000, 'live',       'power_nopartial'),
+    ('v3_live_5s_risk',   True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'live',       'power_nopartial'),
+    ('v3_strict_partial', True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'live',       'strict_partial'),
+    ('v3_strict_lag5ms',  True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  2_000_000, 'lag5ms',     'power_partial'),
+    ('v3_placebo_60s',    True,  0.5, 0.01, 2.5, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 5.0, 600.0, 50.0, True,  1_000_000, 'placebo60s', 'power_nopartial'),
 )
 
 
@@ -120,13 +114,10 @@ def basis_grid_safe(sig_ts, sig_mid, tgt_ts, tgt_mid):
 
 
 def fifo_pnl_split(f, end_mid):
-    """Exact FIFO split into realized closed round-trip PnL vs unrealized EOD mark-to-market."""
-    lots = deque()  # [signed_qty, price]
+    lots = deque()
     realized = 0.0
     for k in range(len(f)):
-        side = float(f[k, 1])
-        px = float(f[k, 2])
-        qty = float(f[k, 3])
+        side, px, qty = float(f[k, 1]), float(f[k, 2]), float(f[k, 3])
         rem = side * qty
         while lots and (lots[0][0] * rem < 0):
             lq, lpx = lots[0]
@@ -173,12 +164,8 @@ def markout_table(f, mid, steps, t0):
             mk[label] = None
             continue
         vv, ww = v[okv], w[okv]
-        mk[label] = {
-            'n': int(okv.sum()),
-            'mean_bp': float(np.mean(vv)),
-            'median_bp': float(np.median(vv)),
-            'qty_weighted_bp': float(np.sum(vv * ww) / np.sum(ww)),
-        }
+        mk[label] = {'n': int(okv.sum()), 'mean_bp': float(np.mean(vv)),
+                     'qty_weighted_bp': float(np.sum(vv * ww) / np.sum(ww))}
     return mk
 
 
@@ -190,11 +177,7 @@ def summarize_arm(res, arm_cfg, order_qty, mid, eq, pos, fills, fits, diag):
     end_mid = float(mid[-1]) if steps else float('nan')
     end_pos = float(pos[-1]) if steps else 0.0
     pnl_bp = (pnl / float(turnover) * 1e4) if turnover > 0 else None
-
     realized, unrealized, fifo_net_q = fifo_pnl_split(f, end_mid)
-    fill_turn = float(np.sum(f[:, 2] * f[:, 3])) if n_fill else 0.0
-    rec_turn_err_pct = abs(fill_turn - float(turnover)) / max(float(turnover), 1.0) * 100.0
-    rec_pos_err_units = abs(fifo_net_q - end_pos) / order_qty
     rec_pnl_err = abs((realized + unrealized - float(fee)) - pnl) if math.isfinite(pnl) else None
 
     mean_abs_pos = float(np.nanmean(np.abs(pos[WARMUP:]))) if steps > WARMUP else None
@@ -202,56 +185,26 @@ def summarize_arm(res, arm_cfg, order_qty, mid, eq, pos, fills, fits, diag):
     tot_qty = float(np.sum(f[:, 3])) if n_fill else 0.0
     avg_hold_s = (mean_abs_pos * quoting_s / (0.5 * tot_qty)) if (mean_abs_pos is not None and tot_qty > 0) else None
 
-    hourly, max_dd = [], None
+    max_dd = None
     if steps:
-        ends = list(range(STEPS_PER_HOUR - 1, steps, STEPS_PER_HOUR))
-        if not ends or ends[-1] != steps - 1:
-            ends.append(steps - 1)
-        prev = 0.0
-        for e in ends:
-            cur = float(np.nan_to_num(eq[e]))
-            hourly.append(round(cur - prev, 4))
-            prev = cur
         e2 = np.nan_to_num(eq, nan=0.0)
         max_dd = float(np.max(np.maximum.accumulate(e2) - e2))
-    pos_hours = sum(1 for x in hourly if x > 0)
-    nz_hours = sum(1 for x in hourly if abs(x) > 1e-9)
-
-    edge_u = None
-    if n_fill:
-        ok_u = np.isfinite(f[:, 5]) & (f[:, 2] > 0)
-        if ok_u.any():
-            e = f[ok_u, 1] * (f[ok_u, 5] - f[ok_u, 2]) / f[ok_u, 2] * 1e4
-            edge_u = float(np.mean(e))
 
     return {
-        'arm': arm_cfg[0],
-        'pnl_usdc': pnl,
-        'fifo_realized_usdc': realized,
-        'fifo_unrealized_usdc': unrealized,
+        'arm': arm_cfg[0], 'status': 'ok',
+        'pnl_usdc': pnl, 'fifo_realized_usdc': realized, 'fifo_unrealized_usdc': unrealized,
         'pnl_bp': pnl_bp,
         'pnl_by_maker_fee_bp': {str(bp): pnl - bp * 1e-4 * float(turnover) for bp in FEE_SCENARIOS_BP},
-        'taker_fee_usdc': float(fee),
-        'fills': int(n_trades),
-        'fill_records': int(n_fill),
-        'turnover_usdc': float(turnover),
-        'submits': int(submits),
-        'cancels': int(cancels),
+        'taker_fee_usdc': float(fee), 'fills': int(n_trades), 'turnover_usdc': float(turnover),
+        'submits': int(submits), 'cancels': int(cancels),
         'cancel_to_fill': float(cancels / max(n_trades, 1)) if n_trades > 0 else None,
         'avg_hold_s': avg_hold_s,
         'max_abs_pos_units': float(max_pos) / order_qty,
-        'mean_abs_pos_units': mean_abs_pos / order_qty if mean_abs_pos is not None else None,
         'end_pos_units': end_pos / order_qty,
         'max_drawdown_usdc': max_dd,
-        'positive_hours': f'{pos_hours}/{nz_hours}',
-        'edge_vs_usdt_bp': edge_u,
-        'audit': {
-            'reconcile_turn_err_pct': round(rec_turn_err_pct, 5),
-            'reconcile_pos_err_units': round(rec_pos_err_units, 5),
-            'reconcile_pnl_err_usdc': round(rec_pnl_err, 5) if rec_pnl_err is not None else None,
-        },
+        'stop_loss_triggers': int(diag[11]),
+        'reconcile_pnl_err': round(rec_pnl_err, 4) if rec_pnl_err is not None else None,
         'markout': markout_table(f, mid, steps, t0),
-        'diag': dict(zip(DIAG_NAMES, (int(v) for v in diag))),
     }
 
 
@@ -265,7 +218,7 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         raise ValueError('Tardis free day must be the first of a month')
     start_us = int(day0.timestamp()) * 1_000_000
     end_us = start_us + int(hours * 3600) * 1_000_000
-    report = {'status': 'started', 'task': 'route_a_v2', 'symbol': symbol,
+    report = {'status': 'started', 'task': 'route_a_v3', 'symbol': symbol,
               'signal': signal, 'day': day, 'hours': hours, 'exchange': EXCHANGE, 'variants': {}}
 
     def save():
@@ -286,7 +239,6 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         sig_cnt = extract_window('book_ticker', day, end_us, sig_bbo, max_rows=MAX_ROWS,
                                  exchange=EXCHANGE, symbol=signal)
         print('DOWNLOADED', signal, 'book_ticker', sig_cnt['rows'], flush=True)
-        report['download_s'] = round(time.time() - t_start, 1)
 
         sig_ts_raw, _, _, _, _, sig_mid, sig_mp_dev, _ = read_bbo_full(sig_bbo)
         tgt_ts, tgt_bid, tgt_ask, tgt_bq, tgt_aq, tgt_mid, _, _ = read_bbo_full(paths['book_ticker'])
@@ -297,13 +249,15 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
         med_mid = float(np.median(tgt_mid))
         order_qty = compute_order_qty(med_mid, lot, TARGET_ORDER_USDC)
         lo, hi = float(tgt_bid.min()), float(tgt_ask.max())
-        day_ret_bp = float((tgt_mid[-1] - tgt_mid[0]) / tgt_mid[0] * 1e4)
+        day_ret_pct = float((tgt_mid[-1] - tgt_mid[0]) / tgt_mid[0] * 100.0)
+        day_amp_pct = float((hi - lo) / med_mid * 100.0)
         report['spec'] = {
             'tick': tick, 'lot': lot, 'mid_median': med_mid, 'tick_bp': tick / med_mid * 1e4,
             'spread_bp_mean': float(np.mean((tgt_ask - tgt_bid) / tgt_mid) * 1e4),
-            'day_ret_bp': day_ret_bp, 'order_qty': order_qty,
-            'order_notional_usdc': order_qty * med_mid, 'max_units': MAX_UNITS,
+            'day_ret_pct': round(day_ret_pct, 2), 'day_amp_pct': round(day_amp_pct, 2),
+            'order_qty': order_qty, 'order_notional_usdc': order_qty * med_mid,
         }
+        print('SPEC', json.dumps(report['spec']), flush=True)
 
         sig_mid = np.ascontiguousarray(sig_mid, np.float64)
         sig_mp_dev = np.ascontiguousarray(sig_mp_dev, np.float64)
@@ -313,10 +267,6 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
 
         grid_live, basis_live, bsig_live, _ = basis_grid_safe(sig_ts_live, sig_mid, tgt_ts, tgt_mid)
         grid_plc, basis_plc, bsig_plc, _ = basis_grid_safe(sig_ts_plc, sig_mid, tgt_ts, tgt_mid)
-        report['basis'] = {
-            'basis_bp_p50': float(np.median(basis_live) / med_mid * 1e4),
-            'sigma_bp_p50': float(np.median(bsig_live) / med_mid * 1e4),
-        }
         del tgt_ts, tgt_bid, tgt_ask, tgt_bq, tgt_aq, tgt_mid, sig_ts_raw
 
         conv_start = min([start_us] + [int(c['first_local_us']) for c in counts.values()
@@ -332,21 +282,20 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
 
         for arm in ARMS:
             (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
-             threat_f, safe_f, hard_f, allow_inside, latency_ns, sig_mode, ex_mode) = arm
+             threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
+             hold_urg_s, sl_bp, allow_inside, latency_ns, sig_mode, ex_mode) = arm
 
-            if sig_mode == 'live':
-                sts, gr, bs, bsg = sig_ts_live, grid_live, basis_live, bsig_live
-            elif sig_mode == 'lag5ms':
-                sts, gr, bs, bsg = sig_ts_lag5, grid_live, basis_live, bsig_live
-            else:
-                sts, gr, bs, bsg = sig_ts_plc, grid_plc, basis_plc, bsig_plc
-
+            sts, gr, bs, bsg = (
+                (sig_ts_live, grid_live, basis_live, bsig_live) if sig_mode == 'live' else
+                (sig_ts_lag5, grid_live, basis_live, bsig_live) if sig_mode == 'lag5ms' else
+                (sig_ts_plc, grid_plc, basis_plc, bsig_plc)
+            )
             asset = (
                 BacktestAsset().data(part_strs).linear_asset(1.0)
                 .constant_order_latency(latency_ns, latency_ns)
                 .trading_value_fee_model(0.0, TAKER_FEE)
                 .tick_size(tick).lot_size(lot)
-                .roi_lb(lo * 0.90).roi_ub(hi * 1.10).last_trades_capacity(20_000)
+                .roi_lb(lo * 0.85).roi_ub(hi * 1.15).last_trades_capacity(20_000)
             )
             if ex_mode == 'strict_partial':
                 asset = asset.risk_adverse_queue_model().partial_fill_exchange()
@@ -365,21 +314,25 @@ def run_symbol_day(symbol, day, hours, chunk_minutes, work_dir, out_path):
             t1 = time.time()
             try:
                 res = run_route_a_glft(
-                    hbt, max_steps, tick, order_qty, MAX_UNITS,
+                    hbt, max_steps, tick, lot, order_qty, MAX_UNITS,
                     sts, sig_mid, sig_mp_dev, gr, bs, bsg,
                     use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
-                    threat_f, safe_f, hard_f, allow_inside,
+                    threat_f, safe_f, hard_f, min_tol_t, min_tol_s,
+                    int(min_life_s * 1e9), hold_urg_s, sl_bp, allow_inside,
                     mid_arr, eq_arr, pos_arr, fills_arr, fits_arr, diag_arr,
                 )
+                v = summarize_arm(res, arm, order_qty, mid_arr, eq_arr, pos_arr, fills_arr, fits_arr, diag_arr)
+                v['runtime_s'] = round(time.time() - t1, 1)
+                report['variants'][name] = v
+                print(f'ARM {name:18s} | pnl={v["pnl_usdc"]:+7.2f} bp={v["pnl_bp"] or 0:+6.2f} '
+                      f'fills={v["fills"]:4d} cxl/f={v["cancel_to_fill"] or 0:5.1f} '
+                      f'hold={v["avg_hold_s"] or 0:4.0f}s sl={v["stop_loss_triggers"]:2d} '
+                      f'dd=${v["max_drawdown_usdc"] or 0:5.2f} {v["runtime_s"]:.1f}s', flush=True)
+            except Exception as aexc:
+                report['variants'][name] = {'arm': name, 'status': 'error', 'error': f'{type(aexc).__name__}: {aexc}'}
+                print(f'ARM {name:18s} | ERROR: {aexc}', flush=True)
             finally:
                 hbt.close()
-            v = summarize_arm(res, arm, order_qty, mid_arr, eq_arr, pos_arr, fills_arr, fits_arr, diag_arr)
-            v['runtime_s'] = round(time.time() - t1, 1)
-            report['variants'][name] = v
-            print(f'ARM {name:20s} | pnl={v["pnl_usdc"]:+7.2f} (real={v["fifo_realized_usdc"]:+7.2f}) '
-                  f'bp={v["pnl_bp"] or 0:+6.2f} fills={v["fills"]:4d} cxl/f={v["cancel_to_fill"] or 0:5.1f} '
-                  f'hold={v["avg_hold_s"] or 0:5.0f}s err={v["audit"]["reconcile_pnl_err_usdc"]} {v["runtime_s"]:.1f}s',
-                  flush=True)
             save()
         report['status'] = 'complete'
     except Exception as exc:
@@ -406,34 +359,32 @@ def aggregate_reports(root_dir, out_json):
         if p.name == 'summary.json':
             continue
         r = json.loads(p.read_text(encoding='utf-8'))
-        if r.get('task') == 'route_a_v2':
+        if r.get('task') == 'route_a_v3':
             reports.append(r)
 
     rows, grouped = [], defaultdict(list)
     for r in reports:
         sym, day, st = r.get('symbol'), r.get('day'), r.get('status')
+        sp = r.get('spec') or {}
         if st != 'complete':
             rows.append({'symbol': sym, 'day': day, 'arm': 'ALL', 'status': st, 'error': r.get('error')})
             continue
         for arm_name, v in (r.get('variants') or {}).items():
+            if v.get('status') != 'ok':
+                rows.append({'symbol': sym, 'day': day, 'arm': arm_name, 'status': 'error', 'error': v.get('error')})
+                continue
             mk = v.get('markout') or {}
-            aud = v.get('audit') or {}
             row = {
-                'symbol': sym, 'day': day, 'arm': arm_name, 'status': 'complete',
-                'pnl_usdc': v.get('pnl_usdc'),
-                'realized_usdc': v.get('fifo_realized_usdc'),
-                'pnl_bp': v.get('pnl_bp'),
-                'pnl_fee0p5': (v.get('pnl_by_maker_fee_bp') or {}).get('0.5'),
+                'symbol': sym, 'day': day, 'arm': arm_name, 'status': 'ok',
+                'day_ret_pct': sp.get('day_ret_pct', 0.0), 'day_amp_pct': sp.get('day_amp_pct', 0.0),
+                'pnl_usdc': v.get('pnl_usdc'), 'realized_usdc': v.get('fifo_realized_usdc'),
+                'pnl_bp': v.get('pnl_bp'), 'taker_fee': v.get('taker_fee_usdc'),
                 'fills': v.get('fills'), 'turnover_k': (v.get('turnover_usdc') or 0.0) / 1e3,
+                'cxl_fill': v.get('cancel_to_fill'), 'hold_s': v.get('avg_hold_s'),
+                'max_dd': v.get('max_drawdown_usdc'), 'sl': v.get('stop_loss_triggers', 0),
                 'mk_1s': (mk.get('1s') or {}).get('qty_weighted_bp'),
                 'mk_60s': (mk.get('60s') or {}).get('qty_weighted_bp'),
                 'mk_5m': (mk.get('5m') or {}).get('qty_weighted_bp'),
-                'mk_15m': (mk.get('15m') or {}).get('qty_weighted_bp'),
-                'cxl_fill': v.get('cancel_to_fill'),
-                'hold_s': v.get('avg_hold_s'),
-                'max_dd': v.get('max_drawdown_usdc'),
-                'rec_pnl_err': aud.get('reconcile_pnl_err_usdc'),
-                'taker_fee': v.get('taker_fee_usdc'),
             }
             rows.append(row)
             grouped[(sym, arm_name)].append(row)
@@ -445,37 +396,62 @@ def aggregate_reports(root_dir, out_json):
             xs = [x[k] for x in lst if x.get(k) is not None and math.isfinite(x[k])]
             return statistics.mean(xs) if xs else None
         tot_pnl = sum(x['pnl_usdc'] for x in lst if x.get('pnl_usdc') is not None)
-        tot_real = sum(x['realized_usdc'] for x in lst if x.get('realized_usdc') is not None)
         tot_turn = sum(x['turnover_k'] for x in lst if x.get('turnover_k') is not None)
         pos_days = sum(1 for x in lst if (x.get('pnl_usdc') or 0) > 0)
-        max_rec = max((x['rec_pnl_err'] or 0.0) for x in lst)
+        worst_day = min(x['pnl_usdc'] for x in lst)
+        best_day = max(x['pnl_usdc'] for x in lst)
+        trend_lst = [x for x in lst if abs(x.get('day_ret_pct', 0)) >= 3.0 or x.get('day_amp_pct', 0) >= 6.0]
+        chop_lst = [x for x in lst if x not in trend_lst]
+        trend_pnl = sum(x['pnl_usdc'] for x in trend_lst) if trend_lst else None
+        chop_pnl = sum(x['pnl_usdc'] for x in chop_lst) if chop_lst else None
         agg.append({
-            'symbol': sym, 'arm': arm, 'days': len(lst), 'pos_days': f'{pos_days}/{len(lst)}',
-            'total_pnl': tot_pnl, 'total_realized': tot_real,
+            'symbol': sym, 'arm': arm, 'pos_days': f'{pos_days}/{len(lst)}',
+            'total_pnl': tot_pnl, 'avg_pnl': tot_pnl / len(lst),
             'w_bp': (tot_pnl / (tot_turn * 1e3) * 1e4) if tot_turn > 0 else None,
-            'fills_d': avg('fills'), 'turn_k_d': avg('turnover_k'), 'cxl_fill': avg('cxl_fill'),
-            'hold_s': avg('hold_s'), 'mk_1s': avg('mk_1s'), 'mk_60s': avg('mk_60s'),
-            'mk_5m': avg('mk_5m'), 'mk_15m': avg('mk_15m'), 'max_dd': avg('max_dd'),
-            'max_rec_err': max_rec,
-            'pnl_by_day': [round(x['pnl_usdc'], 2) for x in sorted(lst, key=lambda y: y['day'])],
+            'worst_day': worst_day, 'best_day': best_day,
+            'trend_days': len(trend_lst), 'trend_pnl': trend_pnl, 'chop_pnl': chop_pnl,
+            'fills_d': avg('fills'), 'cxl_fill': avg('cxl_fill'), 'hold_s': avg('hold_s'),
+            'sl_d': avg('sl'), 'mk_1s': avg('mk_1s'), 'mk_5m': avg('mk_5m'),
+            'max_dd_worst': max(x['max_dd'] or 0.0 for x in lst),
         })
 
     out_json.write_text(json.dumps({'aggregate': agg, 'runs': rows}, indent=2), encoding='utf-8')
-
-    # Table 1: Highlight Audit & Best Arms per symbol
     lines = [
-        '## Route A v2: 10-Symbol 3-Month L2 Summary + Hostile Audits (0% Maker Fee, $100/order)', '',
-        '| symbol | arm | +/n | totalPnL | FIFOreal | w-bp | fills/d | cxl/fill | hold(s) | mk1s | mk60s | mk5m | maxDD | recErr | PnL(9/10/11) |',
-        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
+        '## Route A v3: Full-Year 2026 (11-Month) Stress Test Summary (0% Maker Fee, $100/order)', '',
+        '| symbol | arm | +/n | totalPnL | avg/d | w-bp | worstDay | bestDay | trendPnL (n) | chopPnL | fills/d | **cxl/fill** | hold(s) | sl/d | mk1s | mk5m | worstDD |',
+        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for a in agg:
         lines.append(
             f"| {a['symbol']} | {a['arm']} | {a['pos_days']} | {_fmt(a['total_pnl'], '{:+.2f}')} | "
-            f"{_fmt(a['total_realized'], '{:+.2f}')} | {_fmt(a['w_bp'], '{:+.2f}')} | "
+            f"{_fmt(a['avg_pnl'], '{:+.2f}')} | {_fmt(a['w_bp'], '{:+.2f}')} | "
+            f"{_fmt(a['worst_day'], '{:+.2f}')} | {_fmt(a['best_day'], '{:+.2f}')} | "
+            f"{_fmt(a['trend_pnl'], '{:+.2f}')} ({a['trend_days']}) | {_fmt(a['chop_pnl'], '{:+.2f}')} | "
             f"{_fmt(a['fills_d'], '{:.0f}')} | {_fmt(a['cxl_fill'], '{:.1f}')} | "
-            f"{_fmt(a['hold_s'], '{:.0f}')} | {_fmt(a['mk_1s'], '{:+.2f}')} | "
-            f"{_fmt(a['mk_60s'], '{:+.2f}')} | {_fmt(a['mk_5m'], '{:+.2f}')} | "
-            f"{_fmt(a['max_dd'], '{:.2f}')} | {_fmt(a['max_rec_err'], '{:.3f}')} | {a['pnl_by_day']} |"
+            f"{_fmt(a['hold_s'], '{:.0f}')} | {_fmt(a['sl_d'], '{:.1f}')} | "
+            f"{_fmt(a['mk_1s'], '{:+.2f}')} | {_fmt(a['mk_5m'], '{:+.2f}')} | {_fmt(a['max_dd_worst'], '{:.2f}')} |"
+        )
+    # Per-day breakdown for key live arm v3_live_5s_risk and v3_live_5s
+    lines.extend([
+        '', '### Monthly Breakdown (`v3_live_5s` vs `v3_live_5s_risk` vs `v3_strict_partial` vs `v3_placebo_60s`)', '',
+        '| symbol | day | ret% | amp% | glft_base | v3_live_5s | cxl/f(5s) | v3_live_5s_risk | sl | strict_partial | placebo_60s |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ])
+    by_sd = defaultdict(dict)
+    for r in rows:
+        if r.get('status') == 'ok':
+            by_sd[(r['symbol'], r['day'])][r['arm']] = r
+    for (sym, day) in sorted(by_sd):
+        d = by_sd[(sym, day)]
+        ref = next(iter(d.values()))
+        def gp(k):
+            return _fmt(d[k]['pnl_usdc'], '{:+.2f}') if k in d else 'ERR'
+        cxl5 = _fmt(d['v3_live_5s']['cxl_fill'], '{:.1f}') if 'v3_live_5s' in d else '-'
+        slr = str(d['v3_live_5s_risk']['sl']) if 'v3_live_5s_risk' in d else '-'
+        lines.append(
+            f"| {sym} | {day} | {ref['day_ret_pct']:+.1f}% | {ref['day_amp_pct']:.1f}% | "
+            f"{gp('glft_base')} | {gp('v3_live_5s')} | {cxl5} | {gp('v3_live_5s_risk')} | {slr} | "
+            f"{gp('v3_strict_partial')} | {gp('v3_placebo_60s')} |"
         )
     return '\n'.join(lines)
 
@@ -486,7 +462,7 @@ def main():
     ap.add_argument('--day', default='2026-11-01')
     ap.add_argument('--hours', type=float, default=24.0)
     ap.add_argument('--chunk-minutes', type=int, default=180)
-    ap.add_argument('--work', type=Path, default=Path('/tmp/kmm_route_a_v2'))
+    ap.add_argument('--work', type=Path, default=Path('/tmp/kmm_route_a_v3'))
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--aggregate', type=Path)
     args = ap.parse_args()
