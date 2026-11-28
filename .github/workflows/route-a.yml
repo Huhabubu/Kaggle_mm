@@ -1,0 +1,147 @@
+name: Route A USDT-anchored wide GLFT (3-month multi-symbol L2 backtest)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "route_a/**"
+      - ".github/workflows/route-a.yml"
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'JSON list of USDC symbols'
+        default: '["BIOUSDC", "HBARUSDC", "LTCUSDC", "NEARUSDC"]'
+      days:
+        description: 'JSON list of Tardis free days (1st of month)'
+        default: '["2026-09-01", "2026-10-01", "2026-11-01"]'
+      hours:
+        description: 'Replay hours per day'
+        default: '24'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: route-a
+  cancel-in-progress: false
+
+env:
+  MM_SHA: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+  HOURS: ${{ github.event.inputs.hours || '24' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      symbols: ${{ steps.cfg.outputs.symbols }}
+      days: ${{ steps.cfg.outputs.days }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Unit tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/route_a:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: python route_a/test_route_a.py
+      - id: cfg
+        shell: bash
+        env:
+          IN_SYMS: ${{ github.event.inputs.symbols || '["BIOUSDC", "HBARUSDC", "LTCUSDC", "NEARUSDC"]' }}
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-09-01", "2026-10-01", "2026-11-01"]' }}
+        run: |
+          echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
+          echo "days=$IN_DAYS" >> "$GITHUB_OUTPUT"
+
+  backtest:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        symbol: ${{ fromJSON(needs.test.outputs.symbols) }}
+        day: ${{ fromJSON(needs.test.outputs.days) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Run 24h L2 replay (${{ matrix.symbol }} ${{ matrix.day }})
+        env:
+          PYTHONPATH: ${{ github.workspace }}/route_a:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python -u route_a/route_a_task.py \
+            --symbol "${{ matrix.symbol }}" \
+            --day "${{ matrix.day }}" \
+            --hours "$HOURS" \
+            --chunk-minutes 180 \
+            --work "$RUNNER_TEMP/route_a" \
+            --out "out/${{ matrix.symbol }}_${{ matrix.day }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: route-a-${{ matrix.symbol }}-${{ matrix.day }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  aggregate:
+    needs: [test, backtest]
+    if: always() && needs.test.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: route-a-*
+          path: all
+          merge-multiple: true
+      - name: Aggregate
+        env:
+          PYTHONPATH: ${{ github.workspace }}/route_a:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: |
+          set -euo pipefail
+          python route_a/route_a_task.py --aggregate all --out summary.json | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          cp summary.json summary.md all/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: route-a-summary
+          path: all/
+          retention-days: 30
