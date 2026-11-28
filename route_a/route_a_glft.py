@@ -1,16 +1,17 @@
-"""Route A: USDT-anchored wide-spread GLFT with queue-protection hysteresis, fast vol, and toxic-flow widening.
+"""Route A v2: USDT-anchored adaptive-spread GLFT with band hysteresis & exact partial-fill tracking.
 
 Strictly causal replay on hftbacktest 2.4.4:
-- USDT BBO is visible at local_timestamp + 1ns (ordering only).
-- Rolling 600s time-weighted basis (USDT_mid - USDC_mid) is queried strictly before `now` (grid_ns[gi] < now).
-- Own fills are observed only after order reply latency (`now >= fill_exch_ts + latency_ns`).
-- All quotes are strictly GTX post-only (`want_bid <= best_ask_tick - 1`, `want_ask >= best_bid_tick + 1`).
+- USDT BBO visible at local_timestamp + sig_extra_ns (>= 1ns; stress arm uses +5ms).
+- Rolling 600s time-weighted basis & bsigma queried strictly before `now` (grid_ns[gi] < now).
+- Rolling EMA of USDC half-spread updated causally at 100ms clock.
+- Band hysteresis: only cancel/requote when target price deviates beyond deadband or breaches hard safety floor.
+- Exact incremental fill recording via order leaves_qty tracking (works for both NoPartialFill and PartialFillExchange).
 """
 import math
 
 import numpy as np
 from numba import njit
-from hftbacktest import BUY, BUY_EVENT, FILLED, GTX, LIMIT, SELL
+from hftbacktest import BUY, BUY_EVENT, GTX, LIMIT, SELL
 
 from glft_core import fit_intensity_from_counts, glft_coefficients, push_change, push_depth
 
@@ -23,10 +24,9 @@ REFIT_EVERY = 50
 GRID = 10
 MAX_BINS = 1000
 MIN_COUNT = 10
-MAX_HALF_BP = 50.0
-TOX_HALF_LIFE_S = 5.0
+MAX_HALF_BP = 80.0
+SPR_EMA_HALF_LIFE_S = 300.0
 FAST_VOL_HALF_LIFE_S = 5.0
-TOX_CAP = 6.0
 
 DIAG_NAMES = (
     'decisions',
@@ -44,23 +44,28 @@ DIAG_NAMES = (
 
 
 @njit(cache=False)
-def should_cancel(is_buy, order_tick, want_tick, allow, hyst_ticks):
-    """Asymmetric queue-protection hysteresis.
-
-    - Threatened side (order closer to fair than want): cancel immediately (0 tolerance).
-    - Safe side (order further from fair than want): only cancel to tighten if gap > hyst_ticks.
-    """
+def should_cancel_band(is_buy, order_tick, want_tick, fair_tick, allow,
+                       tol_threat_ticks, tol_safe_ticks, hard_min_dist_ticks):
+    """Event-driven band hysteresis: cancel only on meaningful price deviation or safety breach."""
     if not allow:
         return True, 1
     if is_buy:
-        if order_tick > want_tick:
+        if hard_min_dist_ticks > 0.0 and order_tick > fair_tick - hard_min_dist_ticks:
             return True, 1
-        if want_tick - order_tick > hyst_ticks:
+        if order_tick > want_tick:
+            if order_tick - want_tick > tol_threat_ticks:
+                return True, 1
+            return False, 0
+        if want_tick - order_tick > tol_safe_ticks:
             return True, 2
         return False, 0
-    if order_tick < want_tick:
+    if hard_min_dist_ticks > 0.0 and order_tick < fair_tick + hard_min_dist_ticks:
         return True, 1
-    if order_tick - want_tick > hyst_ticks:
+    if order_tick < want_tick:
+        if want_tick - order_tick > tol_threat_ticks:
+            return True, 1
+        return False, 0
+    if order_tick - want_tick > tol_safe_ticks:
         return True, 2
     return False, 0
 
@@ -69,10 +74,8 @@ def should_cancel(is_buy, order_tick, want_tick, allow, hyst_ticks):
 def compute_quotes(fair_tick, q, half_bid_ticks, half_ask_ticks, skew_ticks,
                    bb, ba, allow_inside_spread):
     """Compute strictly passive GTX bid/ask ticks."""
-    raw_bid = math.floor(fair_tick - half_bid_ticks - skew_ticks * q)
-    raw_ask = math.ceil(fair_tick + half_ask_ticks - skew_ticks * q)
-    bid = raw_bid
-    ask = raw_ask
+    bid = math.floor(fair_tick - half_bid_ticks - skew_ticks * q)
+    ask = math.ceil(fair_tick + half_ask_ticks - skew_ticks * q)
     clamped = 0
     if allow_inside_spread:
         if bid > ba - 1:
@@ -98,12 +101,12 @@ def compute_quotes(fair_tick, q, half_bid_ticks, half_ask_ticks, skew_ticks,
 @njit(cache=False)
 def run_route_a_glft(
     hbt, max_steps, tick, order_qty, max_units,
-    sig_ts, sig_mid, sig_mp_dev, grid_ns, basis,
-    use_usdt_fair, w_mp, gamma, min_half_bp, hyst_ticks,
-    use_fast_vol, tox_step_bp, allow_inside_spread,
+    sig_ts, sig_mid, sig_mp_dev, grid_ns, basis, bsigma,
+    use_usdt_fair, w_mp, gamma, min_half_bp, k_spr, k_bsig,
+    threat_frac, safe_frac, hard_frac, allow_inside_spread,
     out_mid, out_eq, out_pos, fills, fits, diag,
 ):
-    """Event-driven Route A GLFT replay.
+    """Event-driven Route A v2 GLFT replay.
 
     fills columns: [exch_ts, side(+1/-1), exec_price, exec_qty, usdc_mid_at_reply, usdt_fair_at_reply]
     """
@@ -120,10 +123,8 @@ def run_route_a_glft(
 
     latest_sig = np.nan
     latest_mp_dev = 0.0
-    prev_sig_sample = np.nan
-    ewma_var = 0.0
-    alpha_vol = 1.0 - math.exp(-STEP_S * math.log(2.0) / FAST_VOL_HALF_LIFE_S)
-    tox_lambda = math.log(2.0) / TOX_HALF_LIFE_S
+    alpha_spr = 1.0 - math.exp(-STEP_S * math.log(2.0) / SPR_EMA_HALF_LIFE_S)
+    ema_half_spr = np.nan
 
     depth_ring = np.zeros(WINDOW, np.int64)
     counts = np.zeros(MAX_BINS + 1, np.int64)
@@ -132,14 +133,16 @@ def run_route_a_glft(
     s1 = s2 = 0.0
     prev_mid = np.nan
 
-    a_hat = k_hat = sigma_slow = sigma_fast = half = skew = 0.0
+    a_hat = k_hat = sigma_slow = half = skew = 0.0
     fitted = False
     n_fit = 0
 
-    tox_buy = tox_sell = 0.0
-    last_tox_ns = t0
-
     oid = 1
+    bid_oid = -1
+    bid_leaves = 0.0
+    ask_oid = -1
+    ask_leaves = 0.0
+
     n_fill = submits = cancels = n_sig_events = n_feed = n_resp = 0
     max_pos = 0.0
     now = t0
@@ -188,6 +191,11 @@ def run_route_a_glft(
             mid = prev_mid
             if valid:
                 mid = (bb + ba) / 2.0
+                hs = 0.5 * (ba - bb)
+                if math.isnan(ema_half_spr):
+                    ema_half_spr = hs
+                else:
+                    ema_half_spr = (1.0 - alpha_spr) * ema_half_spr + alpha_spr * hs
             if valid and not math.isnan(prev_mid):
                 furthest = 0.0
                 for tr in hbt.last_trades(0):
@@ -203,13 +211,6 @@ def run_route_a_glft(
             hbt.clear_last_trades(0)
             prev_mid = mid
 
-            if math.isfinite(latest_sig):
-                if math.isfinite(prev_sig_sample):
-                    ds = (latest_sig - prev_sig_sample) / tick
-                    ewma_var = (1.0 - alpha_vol) * ewma_var + alpha_vol * ds * ds
-                    sigma_fast = math.sqrt(ewma_var / STEP_S) if ewma_var > 0.0 else 0.0
-                prev_sig_sample = latest_sig
-
             if n_sample % REFIT_EVERY == 0 and d_fill >= MIN_FIT_STEPS:
                 a, k, ok = fit_intensity_from_counts(counts, d_fill * STEP_S, MIN_COUNT)
                 mean = s1 / c_fill
@@ -219,15 +220,12 @@ def run_route_a_glft(
                     a_hat = a
                     k_hat = k * GRID
                     fitted = True
-                eff_sigma = sigma_slow
-                if use_fast_vol and sigma_fast > eff_sigma:
-                    eff_sigma = sigma_fast
-                if fitted and eff_sigma > 0.0:
-                    half, skew = glft_coefficients(a_hat, k_hat, eff_sigma, gamma, 1.0)
+                if fitted and sigma_slow > 0.0:
+                    half, skew = glft_coefficients(a_hat, k_hat, sigma_slow, gamma, 1.0)
                 if fitted and n_fit < fits.shape[0]:
                     fits[n_fit, 0] = a_hat
                     fits[n_fit, 1] = k_hat
-                    fits[n_fit, 2] = eff_sigma
+                    fits[n_fit, 2] = sigma_slow
                     fits[n_fit, 3] = half
                     fits[n_fit, 4] = skew
                     n_fit += 1
@@ -243,13 +241,6 @@ def run_route_a_glft(
         if not (status == 2 or status == 3 or sig_event or sample_event):
             continue
 
-        if tox_step_bp > 0.0 and now > last_tox_ns:
-            dt_s = (now - last_tox_ns) * 1e-9
-            dec = math.exp(-dt_s * tox_lambda)
-            tox_buy *= dec
-            tox_sell *= dec
-            last_tox_ns = now
-
         pos = hbt.position(0)
         if abs(pos) > max_pos:
             max_pos = abs(pos)
@@ -261,32 +252,51 @@ def run_route_a_glft(
         mid_px = 0.5 * (bb + ba) * tick if book_ok else np.nan
 
         cur_basis = np.nan
+        cur_bsig = 0.0
         if grid_ns.shape[0] > 0:
             gi = np.searchsorted(grid_ns, now, side='left') - 1
             if gi >= 0 and math.isfinite(basis[gi]):
                 cur_basis = basis[gi]
+                if math.isfinite(bsigma[gi]) and bsigma[gi] > 0.0:
+                    cur_bsig = bsigma[gi]
         usdt_fair_px = (latest_sig - cur_basis + w_mp * latest_mp_dev) if (
             math.isfinite(latest_sig) and math.isfinite(cur_basis)
         ) else np.nan
 
+        # Exact incremental fill recording (handles both full & partial fills!)
         values = hbt.orders(0).values()
         while values.has_next():
             o = values.get()
-            if o.status == FILLED:
-                if n_fill >= fills.shape[0]:
-                    raise ValueError('fill trace capacity exceeded')
-                fills[n_fill, 0] = o.exch_timestamp
-                fills[n_fill, 1] = 1.0 if o.side == BUY else -1.0
-                fills[n_fill, 2] = o.exec_price
-                fills[n_fill, 3] = o.exec_qty
-                fills[n_fill, 4] = mid_px
-                fills[n_fill, 5] = usdt_fair_px
-                n_fill += 1
-                if tox_step_bp > 0.0:
-                    if o.side == BUY:
-                        tox_buy = min(tox_buy + 1.0, TOX_CAP)
-                    else:
-                        tox_sell = min(tox_sell + 1.0, TOX_CAP)
+            if o.side == BUY:
+                prev_l = bid_leaves if o.order_id == bid_oid else o.qty
+                filled_now = prev_l - o.leaves_qty
+                if filled_now > 1e-12:
+                    if n_fill >= fills.shape[0]:
+                        raise ValueError('fill trace capacity exceeded')
+                    fills[n_fill, 0] = o.exch_timestamp
+                    fills[n_fill, 1] = 1.0
+                    fills[n_fill, 2] = o.exec_price
+                    fills[n_fill, 3] = filled_now
+                    fills[n_fill, 4] = mid_px
+                    fills[n_fill, 5] = usdt_fair_px
+                    n_fill += 1
+                if o.order_id == bid_oid:
+                    bid_leaves = o.leaves_qty
+            elif o.side == SELL:
+                prev_l = ask_leaves if o.order_id == ask_oid else o.qty
+                filled_now = prev_l - o.leaves_qty
+                if filled_now > 1e-12:
+                    if n_fill >= fills.shape[0]:
+                        raise ValueError('fill trace capacity exceeded')
+                    fills[n_fill, 0] = o.exch_timestamp
+                    fills[n_fill, 1] = -1.0
+                    fills[n_fill, 2] = o.exec_price
+                    fills[n_fill, 3] = filled_now
+                    fills[n_fill, 4] = mid_px
+                    fills[n_fill, 5] = usdt_fair_px
+                    n_fill += 1
+                if o.order_id == ask_oid:
+                    ask_leaves = o.leaves_qty
         hbt.clear_inactive_orders(0)
 
         if now >= t_stop or n_sample <= WARMUP or not book_ok:
@@ -294,19 +304,24 @@ def run_route_a_glft(
 
         mid = (bb + ba) / 2.0
         px_per_bp = mid * 1e-4
-        floor_ticks = min_half_bp * px_per_bp
         max_half_ticks = MAX_HALF_BP * px_per_bp
 
-        eff_sigma = sigma_slow
-        if use_fast_vol and sigma_fast > eff_sigma:
-            eff_sigma = sigma_fast
+        # Strictly causal adaptive floor
+        floor_ticks = min_half_bp * px_per_bp
+        if k_spr > 0.0 and math.isfinite(ema_half_spr):
+            spr_fl = k_spr * ema_half_spr
+            if spr_fl > floor_ticks:
+                floor_ticks = spr_fl
+        if k_bsig > 0.0 and cur_bsig > 0.0:
+            bsig_fl = k_bsig * (cur_bsig / tick)
+            if bsig_fl > floor_ticks:
+                floor_ticks = bsig_fl
 
         cur_half = half
         cur_skew = skew
-        if fitted and eff_sigma > 0.0:
-            if use_fast_vol:
-                cur_half, cur_skew = glft_coefficients(a_hat, k_hat, eff_sigma, gamma, 1.0)
-        elif min_half_bp > 0.0:
+        if fitted and sigma_slow > 0.0:
+            pass
+        elif floor_ticks > 0.0:
             cur_half = floor_ticks
             cur_skew = max(0.25 * floor_ticks, 0.5)
             diag[3] += 1
@@ -330,15 +345,15 @@ def run_route_a_glft(
         if base_half > max_half_ticks:
             base_half = max_half_ticks
 
-        tox_ticks_step = tox_step_bp * px_per_bp
-        half_bid = min(base_half + tox_ticks_step * tox_buy, max_half_ticks)
-        half_ask = min(base_half + tox_ticks_step * tox_sell, max_half_ticks)
-
         q = pos / order_qty
         want_bid, want_ask, clamped = compute_quotes(
-            fair_tick, q, half_bid, half_ask, cur_skew, bb, ba, allow_inside_spread
+            fair_tick, q, base_half, base_half, cur_skew, bb, ba, allow_inside_spread
         )
         diag[10] += clamped
+
+        tol_threat = int(math.floor(threat_frac * base_half))
+        tol_safe = int(math.floor(safe_frac * base_half))
+        hard_min = hard_frac * base_half
 
         allow_bid = q < max_units - 1e-9 and want_bid > 0
         allow_ask = q > -max_units + 1e-9
@@ -351,7 +366,10 @@ def run_route_a_glft(
             if o.side == BUY:
                 has_bid = True
                 if o.cancellable:
-                    do_c, reason = should_cancel(True, o.price_tick, want_bid, allow_bid, hyst_ticks)
+                    do_c, reason = should_cancel_band(
+                        True, o.price_tick, want_bid, fair_tick, allow_bid,
+                        tol_threat, tol_safe, hard_min
+                    )
                     if do_c:
                         hbt.cancel(0, o.order_id, False)
                         cancels += 1
@@ -361,7 +379,10 @@ def run_route_a_glft(
             elif o.side == SELL:
                 has_ask = True
                 if o.cancellable:
-                    do_c, reason = should_cancel(False, o.price_tick, want_ask, allow_ask, hyst_ticks)
+                    do_c, reason = should_cancel_band(
+                        False, o.price_tick, want_ask, fair_tick, allow_ask,
+                        tol_threat, tol_safe, hard_min
+                    )
                     if do_c:
                         hbt.cancel(0, o.order_id, False)
                         cancels += 1
@@ -371,27 +392,44 @@ def run_route_a_glft(
 
         if allow_bid and not has_bid:
             hbt.submit_buy_order(0, oid, want_bid * tick, order_qty, GTX, LIMIT, False)
+            bid_oid = oid
+            bid_leaves = order_qty
             oid += 1
             submits += 1
         if allow_ask and not has_ask:
             hbt.submit_sell_order(0, oid, want_ask * tick, order_qty, GTX, LIMIT, False)
+            ask_oid = oid
+            ask_leaves = order_qty
             oid += 1
             submits += 1
         diag[0] += 1
 
+    # Flush trailing fills on any orders remaining in map at replay end
     values = hbt.orders(0).values()
     while values.has_next():
         o = values.get()
-        if o.status == FILLED:
-            if n_fill >= fills.shape[0]:
-                raise ValueError('fill trace capacity exceeded')
-            fills[n_fill, 0] = o.exch_timestamp
-            fills[n_fill, 1] = 1.0 if o.side == BUY else -1.0
-            fills[n_fill, 2] = o.exec_price
-            fills[n_fill, 3] = o.exec_qty
-            fills[n_fill, 4] = np.nan
-            fills[n_fill, 5] = np.nan
-            n_fill += 1
+        if o.side == BUY:
+            prev_l = bid_leaves if o.order_id == bid_oid else o.qty
+            filled_now = prev_l - o.leaves_qty
+            if filled_now > 1e-12 and n_fill < fills.shape[0]:
+                fills[n_fill, 0] = o.exch_timestamp
+                fills[n_fill, 1] = 1.0
+                fills[n_fill, 2] = o.exec_price
+                fills[n_fill, 3] = filled_now
+                fills[n_fill, 4] = np.nan
+                fills[n_fill, 5] = np.nan
+                n_fill += 1
+        elif o.side == SELL:
+            prev_l = ask_leaves if o.order_id == ask_oid else o.qty
+            filled_now = prev_l - o.leaves_qty
+            if filled_now > 1e-12 and n_fill < fills.shape[0]:
+                fills[n_fill, 0] = o.exch_timestamp
+                fills[n_fill, 1] = -1.0
+                fills[n_fill, 2] = o.exec_price
+                fills[n_fill, 3] = filled_now
+                fills[n_fill, 4] = np.nan
+                fills[n_fill, 5] = np.nan
+                n_fill += 1
 
     st = hbt.state_values(0)
     return (n_sample, n_fill, n_fit, submits, cancels, max_pos, n_sig_events,
