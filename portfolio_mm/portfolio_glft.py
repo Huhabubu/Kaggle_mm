@@ -499,8 +499,9 @@ def run_portfolio_glft(
                 hbt.clear_inactive_orders(1)
             continue
 
-        bq_u = bu.best_bid_qty
-        aq_u = bu.best_ask_qty
+        # Workaround upstream hftbacktest 2.4.4 ROIVectorMarketDepth.best_bid_qty typo
+        bq_u = bu.bid_qty_at_tick(bb_u)
+        aq_u = bu.ask_qty_at_tick(ba_u)
         denom_u = bq_u + aq_u
         mp_dev_u = (0.5 * (ba_u - bb_u) * tick_u * (bq_u - aq_u) / denom_u) if denom_u > 0.0 else 0.0
 

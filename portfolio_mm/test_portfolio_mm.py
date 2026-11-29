@@ -101,8 +101,8 @@ class TestPortfolioMMV61(unittest.TestCase):
             # CRITICAL ASSERTIONS: ZERO ghost levels at 10.00, 10.01, 10.02, 10.03, 10.04!
             self.assertEqual(book.best_bid_tick, 999)
             self.assertEqual(book.best_ask_tick, 1001)
-            self.assertAlmostEqual(book.best_bid_qty, 42.0)
-            self.assertAlmostEqual(book.best_ask_qty, 33.0)
+            self.assertAlmostEqual(book.bid_qty_at_tick(999), 42.0)
+            self.assertAlmostEqual(book.ask_qty_at_tick(1001), 33.0)
             for ghost_tick in (1000, 1001, 1002, 1003, 1004):
                 self.assertEqual(book.bid_qty_at_tick(ghost_tick), 0.0, f'ghost bid left at tick {ghost_tick}!')
             for ghost_tick in (1005, 1006, 1007, 1008, 1009):
