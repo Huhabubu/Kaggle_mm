@@ -230,8 +230,8 @@ def build_l1_hbt_array(ex_ts, loc_ts, bid, ask, bq, aq, trades_csv):
     )
     from hftbacktest.types import event_dtype
 
-    buy_flag = np.uint64(DEPTH_EVENT | BUY_EVENT | EXCH_EVENT | LOCAL_EVENT)
-    sell_flag = np.uint64(DEPTH_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT)
+    buy_flag = np.uint64(DEPTH_EVENT | BUY_EVENT)
+    sell_flag = np.uint64(DEPTH_EVENT | SELL_EVENT)
     d_ev_f, d_ex, d_loc, d_px, d_qty, dropped_stale = _emit_l1_depth_rows(
         ex_ts, loc_ts, bid, ask, bq, aq, buy_flag, sell_flag,
     )
@@ -256,8 +256,8 @@ def build_l1_hbt_array(ex_ts, loc_ts, bid, ask, bq, aq, trades_csv):
     if nt > 0:
         t_arr['ev'] = np.where(
             is_buy[ok_t],
-            TRADE_EVENT | BUY_EVENT | EXCH_EVENT | LOCAL_EVENT,
-            TRADE_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT,
+            TRADE_EVENT | BUY_EVENT,
+            TRADE_EVENT | SELL_EVENT,
         )
         t_arr['exch_ts'] = t_ex[ok_t]
         t_arr['local_ts'] = t_loc[ok_t]
