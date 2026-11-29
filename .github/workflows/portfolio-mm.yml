@@ -10,10 +10,10 @@ on:
     inputs:
       symbols:
         description: 'JSON list of USDC symbols'
-        default: '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]'
+        default: '["PNUTUSDC","HBARUSDC","BOMEUSDC","NEOUSDC","ORDIUSDC"]'
       days:
         description: 'JSON list of Tardis free days'
-        default: '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]'
+        default: '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-08-01","2026-11-01"]'
       hours:
         description: 'Replay hours per day'
         default: '24'
@@ -53,8 +53,8 @@ jobs:
       - id: cfg
         shell: bash
         env:
-          IN_SYMS: ${{ github.event.inputs.symbols || '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]' }}
-          IN_DAYS: ${{ github.event.inputs.days || '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]' }}
+          IN_SYMS: ${{ github.event.inputs.symbols || '["PNUTUSDC","HBARUSDC","BOMEUSDC","NEOUSDC","ORDIUSDC"]' }}
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-08-01","2026-11-01"]' }}
         run: |
           echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
           echo "days=$IN_DAYS" >> "$GITHUB_OUTPUT"
@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 12
+      max-parallel: 16
       matrix:
         symbol: ${{ fromJSON(needs.test.outputs.symbols) }}
         day: ${{ fromJSON(needs.test.outputs.days) }}
