@@ -68,12 +68,12 @@ KNOWN_LOTS = {
 #  hedge_mode, hedge_trig, hedge_stop, max_unh_taker,
 #  ex_mode, sig_lag_ms, lat_ms)
 ARMS = (
-    ('a1_single_1ord',   True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3,  5.0, 1, 1.50, True, 0, 0.45, 0.25, 3.0, 0.0, 1.00, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a2_wide_5s',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3,  5.0, 2, 1.80, True, 0, 0.45, 0.25, 3.0, 0.0, 1.00, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_asym_5s',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3,  5.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_asym_12s',      True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_12s_strict',    True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 99.0, 0.0, 99.0, 'strict_partial',  0.0, 1.0),
-    ('a3_12s_lag5_rtt4', True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 99.0, 0.0, 99.0, 'power_nopartial', 5.0, 4.0),
+    ('a3_asym_12s',     True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_vol_q1',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_vol_q0',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 4.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_vol_spr_gate', True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 4.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_vol_strict',   True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'strict_partial',  0.0, 1.0),
+    ('a2_vol_q1',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.80, True, 0, 0.45, 0.25, 3.0, 0.0, 1.00, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
 )
 
 
@@ -447,6 +447,7 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
              threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
              n_layers, layer_step_f, allow_inside,
              asym_mode, flow_enter, flow_exit, shield_hold_s, inv_cap_l2, widen_mult,
+             vol_cap_mode, vol_ref_bp, vol_q_min, vol_zero_thr, spr_gate_bp, spr_gate_floor_bp,
              h_mode, h_trig, h_stop, max_unh_taker,
              ex_mode, sig_lag_ms, lat_ms) = arm
 
@@ -492,6 +493,7 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
                     threat_f, safe_f, hard_f, min_tol_t, min_tol_s, int(min_life_s * 1e9),
                     n_layers, layer_step_f, allow_inside,
                     asym_mode, flow_enter, flow_exit, int(shield_hold_s * 1e9), inv_cap_l2, widen_mult,
+                    vol_cap_mode, vol_ref_bp, vol_q_min, vol_zero_thr, spr_gate_bp, spr_gate_floor_bp,
                     h_mode, h_trig, h_stop, max_unh_taker,
                     mid_arr, eq_tot, eq_c, eq_u, pos_c, pos_u, eq_utc_1m, hour_snaps, diag_arr,
                 )

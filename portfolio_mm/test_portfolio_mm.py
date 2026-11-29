@@ -12,7 +12,7 @@ sys.path.insert(0, str(THIS_DIR))
 
 from portfolio_glft import (
     DIAG_NAMES, MAX_LAYERS, WARMUP,
-    asym_layer_policy, compute_asym_ladder, run_portfolio_glft, update_flow_shields,
+    asym_layer_policy, compute_asym_ladder, compute_vol_cap, run_portfolio_glft, update_flow_shields,
 )
 from portfolio_task import (
     build_l1_hbt_array, compute_causal_init_mid, compute_common_qty, ffill_utc_1m, lag_hbt_array,
@@ -45,6 +45,27 @@ class TestPortfolioMMV61(unittest.TestCase):
         # At t0 + 4s, once flow recovers to -0.20 (> -0.25), turns OFF cleanly
         sb, sbu, sa, sau = update_flow_shields(t0 + 4_000_000_000, -0.20, 0.45, 0.25, hold, sb, sbu, sa, sau)
         self.assertFalse(sb)
+
+    def test_vol_cap_scaling_and_reduce_only(self):
+        # px_per_bp = 1.0 -> sigma_eff directly in bp/sqrt(s)
+        # Normal vol (<= 1.5 bp/sqrt(s), <= ema_ref): full 10 units
+        q, r = compute_vol_cap(10.0, 1, 1.2, 1.2, 1.0, 1.5, 1.0, 0.0)
+        self.assertEqual((q, r), (10.0, 1.0))
+        # 2x spike -> 5 units
+        q, r = compute_vol_cap(10.0, 1, 3.0, 1.5, 1.0, 1.5, 1.0, 0.0)
+        self.assertEqual((q, r), (5.0, 2.0))
+        # 3x spike -> 3 units
+        q, r = compute_vol_cap(10.0, 1, 4.5, 1.5, 1.0, 1.5, 1.0, 0.0)
+        self.assertEqual((q, r), (3.0, 3.0))
+        # 12x extreme storm with q_min=1 -> floored at 1 unit
+        q, r = compute_vol_cap(10.0, 1, 18.0, 1.5, 1.0, 1.5, 1.0, 0.0)
+        self.assertEqual(q, 1.0)
+        # 4.5x storm with zero_thr=4.0 -> 0.0 (Reduce-Only!)
+        q, r = compute_vol_cap(10.0, 1, 6.75, 1.5, 1.0, 1.5, 1.0, 4.0)
+        self.assertEqual(q, 0.0)
+        # Disabled mode (0) -> always 10.0
+        q, r = compute_vol_cap(10.0, 0, 18.0, 1.5, 1.0, 1.5, 1.0, 4.0)
+        self.assertEqual((q, r), (10.0, 1.0))
 
     def test_asym_layer_policy(self):
         self.assertEqual(asym_layer_policy(2, 0.0, False, False, 1, 2.0, 1.4), (2, 2, 1.0, 1.0))
@@ -206,6 +227,7 @@ class TestPortfolioMMV61(unittest.TestCase):
                     True, 0.5, 0.01, 3.0, 2.5, 3.5,
                     0.30, 0.55, 0.50, 2, 3, 5_000_000_000,
                     2, 1.50, True, 1, 0.45, 0.25, 3_000_000_000, 2.0, 1.40,
+                    1, 1.5, 1.0, 0.0, 4.0, 6.0,
                     0, 99.0, 0.0, 99.0,
                     mid_arr, eq_tot, eq_c, eq_u, pos_c, pos_u, eq_utc_1m, hour_snaps, diag,
                 )

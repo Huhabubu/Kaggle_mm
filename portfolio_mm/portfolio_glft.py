@@ -23,6 +23,7 @@ STEP_NS = 100_000_000
 STEP_S = 0.1
 WARMUP = 6000
 WINDOW = 6000
+STEPS_1M = 600
 MIN_FIT_STEPS = 600
 REFIT_EVERY = 50
 GRID = 10
@@ -30,6 +31,7 @@ MAX_BINS = 1000
 MIN_COUNT = 10
 MAX_HALF_BP = 100.0
 SPR_EMA_HALF_LIFE_S = 300.0
+SIG_REF_HALF_LIFE_S = 1800.0
 FLOW_WIN_STEPS = 30                      # 3.0s USDT signed trade flow at 100ms
 FLOW_MIN_NOTIONAL = 500.0                # ignore tiny noise prints (< $500 / 3s)
 USDT_PASSIVE_MIN_LIFE_NS = 500_000_000
@@ -51,6 +53,8 @@ DIAG_NAMES = (
     'usdt_cancels',
     'flow_shield_bid',
     'flow_shield_ask',
+    'vol_cap_tight_steps',
+    'spr_gate_steps',
 )
 
 
@@ -78,6 +82,30 @@ def should_cancel_order(is_buy, order_tick, want_tick, res_tick, allow,
     if order_tick < want_tick:
         return (want_tick - order_tick) > tol_threat_ticks
     return (order_tick - want_tick) > tol_safe_ticks
+
+
+@njit(cache=False)
+def compute_vol_cap(max_units, vol_cap_mode, sigma_eff, ema_sigma_ref,
+                    px_per_bp, vol_ref_bp, vol_q_min, vol_zero_thr):
+    """Compute (eff_max_units, vol_ratio) using volatility-standardized risk budget q * sigma."""
+    if vol_cap_mode == 0 or sigma_eff <= 0.0 or px_per_bp <= 0.0:
+        return max_units, 1.0
+    m_rel = (sigma_eff / ema_sigma_ref) if (ema_sigma_ref > 0.0) else 1.0
+    sigma_eff_bp = sigma_eff / px_per_bp
+    m_abs = (sigma_eff_bp / vol_ref_bp) if (vol_ref_bp > 0.0) else 1.0
+    ratio = 1.0
+    if m_rel > ratio:
+        ratio = m_rel
+    if m_abs > ratio:
+        ratio = m_abs
+    if vol_zero_thr > 0.0 and ratio >= vol_zero_thr:
+        return 0.0, ratio
+    dyn = math.floor(max_units / ratio + 1e-9)
+    if dyn < vol_q_min:
+        dyn = vol_q_min
+    if dyn > max_units:
+        dyn = max_units
+    return dyn, ratio
 
 
 @njit(cache=False)
@@ -287,6 +315,7 @@ def run_portfolio_glft(
     threat_frac, safe_frac, hard_frac, min_tol_threat, min_tol_safe, min_life_ns,
     n_layers, layer_step_f, allow_inside,
     asym_mode, flow_enter, flow_exit, shield_hold_ns, inv_cap_l2, widen_mult,
+    vol_cap_mode, vol_ref_bp, vol_q_min, vol_zero_thr, spr_gate_bp, spr_gate_floor_bp,
     hedge_mode, hedge_trig, hedge_stop, max_unhedged_taker,
     out_mid, out_eq_tot, out_eq_c, out_eq_u, out_pos_c, out_pos_u,
     out_eq_utc_1m, out_hour_snaps, diag,
@@ -303,7 +332,15 @@ def run_portfolio_glft(
     gp = -1
 
     alpha_spr = 1.0 - math.exp(-STEP_S * math.log(2.0) / SPR_EMA_HALF_LIFE_S)
+    alpha_sref = 1.0 - math.exp(-(REFIT_EVERY * STEP_S) * math.log(2.0) / SIG_REF_HALF_LIFE_S)
     ema_half_spr = np.nan
+    ema_sigma_ref = 0.0
+    u_sq_ring = np.zeros(STEPS_1M, np.float64)
+    u_sq_idx = 0
+    u_sq_fill = 0
+    u_sq_sum = 0.0
+    prev_u_sample_px = np.nan
+    sigma_1m_usdt = 0.0
 
     depth_ring = np.zeros(WINDOW, np.int64)
     counts = np.zeros(MAX_BINS + 1, np.int64)
@@ -428,13 +465,28 @@ def run_portfolio_glft(
             bb_u = bu.best_bid_tick
             ba_u = bu.best_ask_tick
             if bb_u > 0 and ba_u > bb_u and ba_u < 1_000_000_000:
-                prev_mid_u_px = 0.5 * (bb_u + ba_u) * tick_u
+                cur_u_px = 0.5 * (bb_u + ba_u) * tick_u
+                if math.isfinite(prev_u_sample_px):
+                    du = (cur_u_px - prev_u_sample_px) / tick_c
+                    sq = du * du
+                    if u_sq_fill == STEPS_1M:
+                        u_sq_sum -= u_sq_ring[u_sq_idx]
+                    else:
+                        u_sq_fill += 1
+                    u_sq_ring[u_sq_idx] = sq
+                    u_sq_sum += sq
+                    u_sq_idx = (u_sq_idx + 1) % STEPS_1M
+                    sigma_1m_usdt = math.sqrt((u_sq_sum / u_sq_fill) / STEP_S) if (u_sq_fill >= 100 and u_sq_sum > 0.0) else 0.0
+                prev_u_sample_px = cur_u_px
+                prev_mid_u_px = cur_u_px
 
             if n_sample % REFIT_EVERY == 0 and d_fill >= MIN_FIT_STEPS:
                 a, k, ok = fit_intensity_from_counts(counts, d_fill * STEP_S, MIN_COUNT)
                 mean = s1 / c_fill
                 var = s2 / c_fill - mean * mean
                 sigma_slow = math.sqrt(var / STEP_S) if var > 0.0 else 0.0
+                if sigma_slow > 0.0:
+                    ema_sigma_ref = sigma_slow if ema_sigma_ref <= 0.0 else ((1.0 - alpha_sref) * ema_sigma_ref + alpha_sref * sigma_slow)
                 if ok:
                     a_hat = a
                     k_hat = k * GRID
@@ -626,7 +678,24 @@ def run_portfolio_glft(
 
         px_per_bp = mid_c * 1e-4
         max_half_ticks = MAX_HALF_BP * px_per_bp
-        floor_ticks = min_half_bp * px_per_bp
+        sigma_eff = sigma_1m_usdt if sigma_1m_usdt > sigma_slow else sigma_slow
+        eff_max_units, vol_ratio = compute_vol_cap(
+            max_units, vol_cap_mode, sigma_eff, ema_sigma_ref,
+            px_per_bp, vol_ref_bp, vol_q_min, vol_zero_thr,
+        )
+        if vol_cap_mode > 0 and eff_max_units < max_units - 1e-9:
+            diag[11] += 1
+
+        eff_min_bp = min_half_bp
+        if spr_gate_bp > 0.0 and math.isfinite(ema_half_spr):
+            if (2.0 * ema_half_spr) / px_per_bp < spr_gate_bp:
+                diag[12] += 1
+                if spr_gate_floor_bp > eff_min_bp:
+                    eff_min_bp = spr_gate_floor_bp
+                if eff_max_units > 4.0:
+                    eff_max_units = 4.0
+
+        floor_ticks = eff_min_bp * px_per_bp
         if k_spr > 0.0 and math.isfinite(ema_half_spr):
             spr_fl = k_spr * ema_half_spr
             if spr_fl > floor_ticks:
@@ -639,7 +708,8 @@ def run_portfolio_glft(
         cur_half = half
         cur_skew = skew
         if fitted and sigma_slow > 0.0:
-            pass
+            if vol_cap_mode > 0 and sigma_eff > sigma_slow:
+                cur_half, cur_skew = glft_coefficients(a_hat, k_hat, sigma_eff, gamma, 1.0)
         elif floor_ticks > 0.0:
             cur_half = floor_ticks
             cur_skew = 0.0
@@ -652,8 +722,9 @@ def run_portfolio_glft(
 
         q_c = pos_c / order_qty
         q_net = net_pos / order_qty
-        # Fix #9: only blend q_net when USDT leg actually holds a position
         q_skew = (q_net + 0.15 * q_c) if (hedge_mode > 0 and abs(pos_u) > 1e-12) else q_c
+        if vol_cap_mode > 0 and abs(q_c) > eff_max_units + 1e-9:
+            cur_skew = cur_skew * (vol_ratio if vol_ratio < 3.0 else 3.0)
 
         nl_b, nl_a, mult_b, mult_a = asym_layer_policy(
             n_layers, q_c, sh_b_on, sh_a_on, asym_mode, inv_cap_l2, widen_mult,
@@ -681,11 +752,15 @@ def run_portfolio_glft(
             allow_inside, nl_b, nl_a, step_b, step_a, want_b, want_a,
         )
 
-        rem_b = int(math.floor(max_units - q_c + 1e-9))
-        rem_a = int(math.floor(max_units + q_c + 1e-9))
-        if rem_b < 0:
+        rem_b = int(math.floor(eff_max_units - q_c + 1e-9))
+        rem_a = int(math.floor(eff_max_units + q_c + 1e-9))
+        if q_c < -1e-9 and rem_b < 1:
+            rem_b = 1
+        elif rem_b < 0:
             rem_b = 0
-        if rem_a < 0:
+        if q_c > 1e-9 and rem_a < 1:
+            rem_a = 1
+        elif rem_a < 0:
             rem_a = 0
         nb = nb_all if nb_all < rem_b else rem_b
         na = na_all if na_all < rem_a else rem_a
