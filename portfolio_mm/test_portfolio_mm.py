@@ -7,7 +7,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+THIS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(THIS_DIR))
+for _c in (THIS_DIR.parent / 'mm' / 'code', Path('/tmp/mm/code')):
+    if _c.is_dir():
+        sys.path.insert(0, str(_c))
+        break
 from portfolio_glft import (
     DIAG_NAMES, MAX_LAYERS, WARMUP,
     asym_layer_policy, compute_asym_ladder, match_ladder_side, run_portfolio_glft,
