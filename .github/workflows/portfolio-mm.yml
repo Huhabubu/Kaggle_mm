@@ -1,0 +1,106 @@
+name: Route A v6 Multi-Coin 0%-Fee Portfolio + Route B Pin-Arb ($10/order)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'portfolio_mm/**'
+      - '.github/workflows/portfolio-mm.yml'
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'JSON list of USDC symbols'
+        default: '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]'
+      days:
+        description: 'JSON list of Tardis free days'
+        default: '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]'
+      hours:
+        description: 'Replay hours per day'
+        default: '24'
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+          path: mm
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
+      - run: python portfolio_mm/test_portfolio_mm.py
+
+  backtest:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        symbol: ${{ fromJSON(inputs.symbols || '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]') }}
+        day: ${{ fromJSON(inputs.days || '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+          path: mm
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
+      - name: Run Route A v6 + Route B dual-asset backtest
+        run: |
+          python -u portfolio_mm/portfolio_task.py \
+            --symbol "${{ matrix.symbol }}" \
+            --day "${{ matrix.day }}" \
+            --hours "${{ inputs.hours || '24' }}" \
+            --work /tmp/port_work \
+            --out "out/port_${{ matrix.symbol }}_${{ matrix.day }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: port-${{ matrix.symbol }}-${{ matrix.day }}
+          path: out/
+          retention-days: 14
+
+  aggregate:
+    needs: backtest
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+          path: mm
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: port-*
+          path: all
+      - run: |
+          python portfolio_mm/portfolio_task.py --aggregate all --out summary.json | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portfolio-summary
+          path: |
+            summary.json
+            summary.md
+          retention-days: 30
