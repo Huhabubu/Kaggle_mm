@@ -1,11 +1,6 @@
 name: Route A v6 Multi-Coin 0%-Fee Portfolio + Route B Pin-Arb ($10/order)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "portfolio_mm/**"
-      - ".github/workflows/portfolio-mm.yml"
   workflow_dispatch:
     inputs:
       symbols:

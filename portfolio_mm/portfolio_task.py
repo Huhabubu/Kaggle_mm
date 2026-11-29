@@ -50,16 +50,11 @@ USDT_TAKER_FEE = 0.0005
 TARGET_ORDER_USDC = 10.0
 MAX_UNITS = 10.0  # $100 max single-side USDC inventory per symbol
 
-KNOWN_LOTS = {
-    'HBARUSDC': 1.0, 'HBARUSDT': 1.0,
-    'BIOUSDC': 1.0, 'BIOUSDT': 1.0,
-    'PNUTUSDC': 1.0, 'PNUTUSDT': 1.0,
-    'ORDIUSDC': 0.1, 'ORDIUSDT': 0.1,
-    'NEOUSDC': 0.001, 'NEOUSDT': 0.01,
-    'BOMEUSDC': 1.0, 'BOMEUSDT': 1.0,
-    'LTCUSDC': 0.001, 'LTCUSDT': 0.001,
-    'DATAIPUSDC': 1.0, 'DATAIPUSDT': 1.0,
-}
+from rolling_select import USDC_SPECS
+KNOWN_LOTS = {}
+for _sym, (_tc, _lc, _lu, _ob) in USDC_SPECS.items():
+    KNOWN_LOTS[_sym] = _lc
+    KNOWN_LOTS[_sym[:-4] + 'USDT'] = _lu
 
 # (name, use_usdt_fair, w_mp, gamma, min_bp, k_spr, k_bsig,
 #  threat_f, safe_f, hard_f, min_tol_t, min_tol_s, min_life_s,
@@ -68,12 +63,9 @@ KNOWN_LOTS = {
 #  hedge_mode, hedge_trig, hedge_stop, max_unh_taker,
 #  ex_mode, sig_lag_ms, lat_ms)
 ARMS = (
-    ('a3_asym_12s',     True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_vol_q1',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_vol_q0',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 4.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_vol_spr_gate', True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 4.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
-    ('a3_vol_strict',   True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'strict_partial',  0.0, 1.0),
-    ('a2_vol_q1',       True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.80, True, 0, 0.45, 0.25, 3.0, 0.0, 1.00, 1, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a1_single_12s', True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 1, 1.50, True, 0, 0.45, 0.25, 3.0, 0.0, 1.00, 0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_asym_12s',   True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'power_nopartial', 0.0, 1.0),
+    ('a3_12s_strict', True, 0.5, 0.01, 3.0, 2.5, 3.5, 0.30, 0.55, 0.50, 2, 3, 12.0, 2, 1.50, True, 1, 0.45, 0.25, 3.0, 2.0, 1.40, 0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0, 'strict_partial',  0.0, 1.0),
 )
 
 
@@ -358,7 +350,7 @@ def summarize_arm(res, arm_cfg, order_qty, eq_tot, eq_c, eq_u, pos_c, pos_u, eq_
     }
 
 
-def run_symbol_day(symbol, day, hours, work_dir, out_path):
+def run_symbol_day(symbol, day, hours, work_dir, out_path, rank=None):
     t_start = time.time()
     if not re.fullmatch('[A-Z0-9]+USDC', symbol or ''):
         raise ValueError(f'expected *USDC symbol, got {symbol}')
@@ -370,7 +362,7 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
     day_start_ns = start_us * 1000
     end_us = start_us + int(hours * 3600) * 1_000_000
     report = {'status': 'started', 'task': 'portfolio_mm_v61', 'symbol': symbol,
-              'usdt_symbol': usdt_sym, 'day': day, 'hours': hours, 'variants': {}}
+              'usdt_symbol': usdt_sym, 'day': day, 'hours': hours, 'rank': rank, 'variants': {}}
 
     def save():
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -593,12 +585,13 @@ def main():
     ap.add_argument('--hours', type=float, default=24.0)
     ap.add_argument('--work', default='/tmp/portfolio_work')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--rank', type=int, default=None)
     ap.add_argument('--aggregate')
     args = ap.parse_args()
     if args.aggregate:
         aggregate_reports(args.aggregate, Path(args.out))
         return 0
-    return run_symbol_day(args.symbol, args.day, args.hours, args.work, Path(args.out))
+    return run_symbol_day(args.symbol, args.day, args.hours, args.work, Path(args.out), rank=args.rank)
 
 
 if __name__ == '__main__':

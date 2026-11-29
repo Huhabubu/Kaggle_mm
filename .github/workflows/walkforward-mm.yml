@@ -1,0 +1,168 @@
+name: Walk-Forward Rolling Coin Selection (T-7..T-1 Binance Archive) + Clean a3_asym_12s L2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "portfolio_mm/rolling_select.py"
+      - "portfolio_mm/portfolio_task.py"
+      - ".github/workflows/walkforward-mm.yml"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'JSON list of target first-of-month days'
+        default: '["2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]'
+      top_k:
+        description: 'Top K symbols selected per month strictly from T-7..T-1'
+        default: '5'
+      hours:
+        description: 'Replay hours per day'
+        default: '24'
+
+permissions:
+  contents: read
+
+env:
+  MM_SHA: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+  HOURS: ${{ github.event.inputs.hours || '24' }}
+  TOP_K: ${{ github.event.inputs.top_k || '5' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Unit & E2E smoke tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: python portfolio_mm/test_portfolio_mm.py
+
+  select:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      pairs: ${{ steps.sel.outputs.pairs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numpy pandas
+      - id: sel
+        name: Strictly causal T-7..T-1 rolling coin selection
+        env:
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]' }}
+        run: |
+          set -euo pipefail
+          python -u portfolio_mm/rolling_select.py \
+            --days "$IN_DAYS" \
+            --top-k "$TOP_K" \
+            --out selection.json \
+            --pairs-out pairs.json
+          echo "pairs=$(cat pairs.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf-selection
+          path: |
+            selection.json
+            pairs.json
+          retention-days: 30
+
+  backtest:
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        pair: ${{ fromJSON(needs.select.outputs.pairs) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Clean a3_asym_12s L2 (${{ matrix.pair.symbol }} ${{ matrix.pair.day }} rank=${{ matrix.pair.rank }})
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python -u portfolio_mm/portfolio_task.py \
+            --symbol "${{ matrix.pair.symbol }}" \
+            --day "${{ matrix.pair.day }}" \
+            --rank "${{ matrix.pair.rank }}" \
+            --hours "$HOURS" \
+            --work "$RUNNER_TEMP/wf_work" \
+            --out "out/wf_${{ matrix.pair.day }}_r${{ matrix.pair.rank }}_${{ matrix.pair.symbol }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wf-${{ matrix.pair.day }}-r${{ matrix.pair.rank }}-${{ matrix.pair.symbol }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  aggregate:
+    needs: [select, backtest]
+    if: always() && needs.select.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Huhabubu/mm
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf-2026-*
+          path: all
+          merge-multiple: true
+      - name: Aggregate Walk-Forward Portfolio
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: |
+          set -euo pipefail
+          python portfolio_mm/portfolio_task.py --aggregate all --out summary.json | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf-summary
+          path: |
+            summary.json
+            summary.md
+          retention-days: 30

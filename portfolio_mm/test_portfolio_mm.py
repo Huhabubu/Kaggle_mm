@@ -14,6 +14,7 @@ from portfolio_glft import (
     DIAG_NAMES, MAX_LAYERS, WARMUP,
     asym_layer_policy, compute_asym_ladder, compute_vol_cap, run_portfolio_glft, update_flow_shields,
 )
+from rolling_select import compute_agg_metrics, prior_dates
 from portfolio_task import (
     build_l1_hbt_array, compute_causal_init_mid, compute_common_qty, ffill_utc_1m, lag_hbt_array,
 )
@@ -45,6 +46,25 @@ class TestPortfolioMMV61(unittest.TestCase):
         # At t0 + 4s, once flow recovers to -0.20 (> -0.25), turns OFF cleanly
         sb, sbu, sa, sau = update_flow_shields(t0 + 4_000_000_000, -0.20, 0.45, 0.25, hold, sb, sbu, sa, sau)
         self.assertFalse(sb)
+
+    def test_rolling_select_causality_and_metrics(self):
+        # Strictly prior dates: NEVER includes target_day!
+        ds = prior_dates('2026-06-01', 7)
+        self.assertEqual(len(ds), 7)
+        self.assertEqual(ds[0], '2026-05-25')
+        self.assertEqual(ds[-1], '2026-05-31')
+        self.assertNotIn('2026-06-01', ds)
+
+        # Synthetic aggTrades: alternating bid=9.995 (ibm=True) & ask=10.005 (ibm=False) -> 10 bp eff spread & positive maker markout!
+        n = 40
+        ts = np.arange(n, dtype=np.int64) * 1000
+        ibm = (np.arange(n) % 2 == 0)
+        px = np.where(ibm, 9.995, 10.005)
+        qty = np.full(n, 10.0)
+        m = compute_agg_metrics(ts, px, qty, ibm)
+        self.assertIsNotNone(m)
+        self.assertAlmostEqual(m['eff_spread_bp'], 10.0, places=1)
+        self.assertGreater(m['maker_mk_5s_bp'], 0.0)
 
     def test_vol_cap_scaling_and_reduce_only(self):
         # px_per_bp = 1.0 -> sigma_eff directly in bp/sqrt(s)
