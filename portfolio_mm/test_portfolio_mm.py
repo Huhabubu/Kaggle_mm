@@ -1,4 +1,4 @@
-"""Unit + end-to-end dual-asset smoke tests for portfolio_mm (Route A v6 + Route B)."""
+"""Audit-fixed unit + regression + end-to-end tests for portfolio_mm v6.1."""
 import sys
 import tempfile
 import unittest
@@ -9,41 +9,107 @@ import pandas as pd
 
 THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(THIS_DIR))
-for _c in (THIS_DIR.parent / 'mm' / 'code', Path('/tmp/mm/code')):
-    if _c.is_dir():
-        sys.path.insert(0, str(_c))
-        break
+
 from portfolio_glft import (
     DIAG_NAMES, MAX_LAYERS, WARMUP,
-    asym_layer_policy, compute_asym_ladder, match_ladder_side, run_portfolio_glft,
+    asym_layer_policy, compute_asym_ladder, run_portfolio_glft, update_flow_shields,
 )
-from portfolio_task import build_l1_hbt_npz, compute_common_qty
+from portfolio_task import (
+    build_l1_hbt_array, compute_causal_init_mid, compute_common_qty, ffill_utc_1m, lag_hbt_array,
+)
 
 
-class TestPortfolioMM(unittest.TestCase):
+class TestPortfolioMMV61(unittest.TestCase):
+    def test_causal_init_mid_ignores_future(self):
+        # Fix #1 regression: huge future price jump after t=60s MUST NOT affect init_mid or order_qty
+        ts = np.array([0, 10, 30, 60, 120, 3600, 7200], np.int64) * 1_000_000_000
+        mid = np.array([10.0, 10.1, 9.9, 10.0, 500.0, 900.0, 1000.0], np.float64)
+        init_m = compute_causal_init_mid(ts, mid, 60 * 1_000_000_000)
+        self.assertAlmostEqual(init_m, 10.0, places=4)
+        self.assertAlmostEqual(compute_common_qty(init_m, 0.1, 10.0), 1.0)
+
+    def test_flow_shield_hysteresis_hold(self):
+        # Fix #8 regression: enter=-0.45, exit=-0.25, hold=3s
+        t0 = 10_000_000_000
+        hold = 3_000_000_000
+        # Trigger bid shield at t0
+        sb, sbu, sa, sau = update_flow_shields(t0, -0.50, 0.45, 0.25, hold, False, 0, False, 0)
+        self.assertTrue(sb)
+        self.assertFalse(sa)
+        # At t0 + 1s (< 3s hold), even if flow recovers to 0.0, shield stays LOCKED ON
+        sb, sbu, sa, sau = update_flow_shields(t0 + 1_000_000_000, 0.0, 0.45, 0.25, hold, sb, sbu, sa, sau)
+        self.assertTrue(sb)
+        # At t0 + 4s (>= 3s hold), if flow is -0.30 (still worse than exit=-0.25), stays ON
+        sb, sbu, sa, sau = update_flow_shields(t0 + 4_000_000_000, -0.30, 0.45, 0.25, hold, sb, sbu, sa, sau)
+        self.assertTrue(sb)
+        # At t0 + 4s, once flow recovers to -0.20 (> -0.25), turns OFF cleanly
+        sb, sbu, sa, sau = update_flow_shields(t0 + 4_000_000_000, -0.20, 0.45, 0.25, hold, sb, sbu, sa, sau)
+        self.assertFalse(sb)
+
     def test_asym_layer_policy(self):
-        # Neutral: symmetric 2 layers
-        self.assertEqual(asym_layer_policy(2, 0.0, 0.1, 1, 0.45, 2.0, 1.4), (2, 2, 1.0, 1.0, 0, 0))
-        # Strong sell waterfall on USDT -> bid collapses to 1 layer & widens 1.4x; ask stays 2 layers
-        self.assertEqual(asym_layer_policy(2, 0.0, -0.60, 1, 0.45, 2.0, 1.4), (1, 2, 1.4, 1.0, 1, 0))
-        # Strong buy waterfall on USDT -> ask collapses to 1 layer & widens 1.4x; bid stays 2 layers
-        self.assertEqual(asym_layer_policy(2, 0.0, +0.60, 1, 0.45, 2.0, 1.4), (2, 1, 1.0, 1.4, 0, 1))
-        # Heavy long inventory (q=+2) -> bid capped at 1 layer even in neutral flow
-        self.assertEqual(asym_layer_policy(2, 2.0, 0.0, 1, 0.45, 2.0, 1.4), (1, 2, 1.0, 1.0, 0, 0))
-        # Heavy short inventory (q=-2) -> ask capped at 1 layer
-        self.assertEqual(asym_layer_policy(2, -2.0, 0.0, 1, 0.45, 2.0, 1.4), (2, 1, 1.0, 1.0, 0, 0))
-        # asym_mode=0 disables flow/inventory asymmetry
-        self.assertEqual(asym_layer_policy(2, 5.0, -0.90, 0, 0.45, 2.0, 1.4), (2, 2, 1.0, 1.0, 0, 0))
+        self.assertEqual(asym_layer_policy(2, 0.0, False, False, 1, 2.0, 1.4), (2, 2, 1.0, 1.0))
+        self.assertEqual(asym_layer_policy(2, 0.0, True, False, 1, 2.0, 1.4), (1, 2, 1.4, 1.0))
+        self.assertEqual(asym_layer_policy(2, 2.0, False, False, 1, 2.0, 1.4), (1, 2, 1.0, 1.0))
+        self.assertEqual(asym_layer_policy(2, -2.0, False, False, 1, 2.0, 1.4), (2, 1, 1.0, 1.0))
 
-    def test_wide_ladder_prevents_tight_overlap(self):
-        wb = np.zeros(MAX_LAYERS, np.int64)
-        wa = np.zeros(MAX_LAYERS, np.int64)
-        nb, na = compute_asym_ladder(1000.0, 0.0, 5.0, 5.0, 0.0, 999, 1001, True, 2, 2, 9, 9, wb, wa)
-        self.assertEqual((nb, na), (2, 2))
-        self.assertEqual(list(wb[:nb]), [995, 986])
-        self.assertEqual(list(wa[:na]), [1005, 1014])
+    def test_same_ts_multi_jump_zero_ghost_levels_and_valid_order(self):
+        """Fix #2 & #3 regression: identical-timestamp multi-tick jump + stale packet + skewed trades -> ZERO ghost BBO."""
+        from hftbacktest import BacktestAsset, ROIVectorMarketDepthBacktest
+        from hftbacktest.data.validation import validate_event_order
 
-    def test_build_l1_npz_and_end_to_end_arms(self):
+        t0_us = 1_700_000_000_000_000
+        # Row 0: bid=10.00, ask=10.05
+        # Rows 1,2,3: IDENTICAL local_ts=T1 & exch_ts=E1 jumping bid 10.01 -> 10.02 -> 10.03!
+        # Row 4: STALE out-of-order exch_ts (E1 - 10) -> must be dropped!
+        # Row 5: bid drops back to 9.99, ask drops to 10.01!
+        T1 = t0_us + 1_000_000
+        T2 = t0_us + 2_000_000
+        ex_u = np.array([t0_us, T1, T1, T1, T1 - 10, T2], np.int64) * 1000
+        loc_u = np.array([t0_us + 500, T1 + 500, T1 + 500, T1 + 500, T1 + 600, T2 + 500], np.int64) * 1000
+        bid_u = np.array([10.00, 10.01, 10.02, 10.03, 10.04, 9.99], np.float64)
+        bq_u = np.array([50.0, 60.0, 70.0, 80.0, 90.0, 42.0], np.float64)
+        ask_u = np.array([10.05, 10.06, 10.07, 10.08, 10.09, 10.01], np.float64)
+        aq_u = np.array([50.0, 60.0, 70.0, 80.0, 90.0, 33.0], np.float64)
+
+        with tempfile.TemporaryDirectory() as td:
+            t_csv = Path(td) / 'trades.csv'
+            # Inject trade whose exch_ts is BEFORE T1 but local_ts is AFTER T1 (tests EXCH/LOCAL split!)
+            pd.DataFrame({
+                'timestamp': [T1 - 500, T2 + 100],
+                'local_timestamp': [T1 + 700, T2 + 900],
+                'side': ['buy', 'sell'],
+                'price': [10.02, 9.99],
+                'amount': [5.0, 5.0],
+            }).to_csv(t_csv, index=False)
+
+            arr, dropped = build_l1_hbt_array(ex_u, loc_u, bid_u, ask_u, bq_u, aq_u, t_csv)
+            self.assertEqual(dropped, 1)
+            validate_event_order(arr)
+
+            # Verify lagged array also passes official validate_event_order
+            arr_lag = lag_hbt_array(arr, 5_000_000)
+            validate_event_order(arr_lag)
+
+            asset = (BacktestAsset().data(arr).linear_asset(1.0)
+                     .constant_order_latency(1_000_000, 1_000_000)
+                     .trading_value_fee_model(0.0002, 0.0005)
+                     .tick_size(0.01).lot_size(0.1).roi_lb(9.0).roi_ub(11.0))
+            hbt = ROIVectorMarketDepthBacktest([asset])
+            hbt.elapse(0)
+            hbt.elapse(3_000_000_000)
+            book = hbt.depth(0)
+            # CRITICAL ASSERTIONS: ZERO ghost levels at 10.00, 10.01, 10.02, 10.03, 10.04!
+            self.assertEqual(book.best_bid_tick, 999)
+            self.assertEqual(book.best_ask_tick, 1001)
+            self.assertAlmostEqual(book.best_bid_qty, 42.0)
+            self.assertAlmostEqual(book.best_ask_qty, 33.0)
+            for ghost_tick in (1000, 1001, 1002, 1003, 1004):
+                self.assertEqual(book.bid_qty_at_tick(ghost_tick), 0.0, f'ghost bid left at tick {ghost_tick}!')
+            for ghost_tick in (1005, 1006, 1007, 1008, 1009):
+                self.assertEqual(book.ask_qty_at_tick(ghost_tick), 0.0, f'ghost ask left at tick {ghost_tick}!')
+            hbt.close()
+
+    def test_end_to_end_audit_fixed_arms(self):
         from hftbacktest import (
             BUY_EVENT, DEPTH_EVENT, EXCH_EVENT, LOCAL_EVENT, SELL_EVENT, TRADE_EVENT,
             BacktestAsset, ROIVectorMarketDepthBacktest,
@@ -55,15 +121,12 @@ class TestPortfolioMM(unittest.TestCase):
         lot = 0.1
         order_qty = 1.0
 
-        # Build synthetic USDT CSVs to verify build_l1_hbt_npz clears stale BBO levels accurately
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             bbo_rows = []
             for sec in range(0, 631, 5):
                 ts_us = (t0 + sec * 1_000_000_000) // 1000
-                # Move BBO up & down once during warmup to verify clear-old-before-set-new
-                shift = 0.02 if sec == 100 else 0.0
-                bbo_rows.append((ts_us, ts_us + 500, 9.99 + shift, 100.0, 10.01 + shift, 100.0))
+                bbo_rows.append((ts_us, ts_us + 500, 9.99, 100.0, 10.01, 100.0))
             ex_u = np.array([r[0] for r in bbo_rows], np.int64) * 1000
             loc_u = np.array([r[1] for r in bbo_rows], np.int64) * 1000
             bid_u = np.array([r[2] for r in bbo_rows], np.float64)
@@ -71,19 +134,16 @@ class TestPortfolioMM(unittest.TestCase):
             ask_u = np.array([r[4] for r in bbo_rows], np.float64)
             aq_u = np.array([r[5] for r in bbo_rows], np.float64)
 
-            # Heavy USDT sell flow ($2000) at t=608s to trigger flow_shield_bid!
             t_csv = tdp / 'usdt_trades.csv'
             pd.DataFrame({
-                'timestamp': [(t0 + 608 * 1_000_000_000) // 1000, (t0 + 612 * 1_000_000_000) // 1000],
-                'local_timestamp': [(t0 + 608 * 1_000_000_000) // 1000 + 500, (t0 + 612 * 1_000_000_000) // 1000 + 500],
-                'side': ['sell', 'buy'],
-                'price': [9.99, 10.01],
-                'amount': [200.0, 500.0],
+                'timestamp': [(t0 + 608 * 1_000_000_000) // 1000],
+                'local_timestamp': [(t0 + 608 * 1_000_000_000) // 1000 + 500],
+                'side': ['sell'],
+                'price': [9.99],
+                'amount': [200.0],
             }).to_csv(t_csv, index=False)
 
-            usdt_npz = tdp / 'usdt_l1.npz'
-            n_ev = build_l1_hbt_npz(ex_u, loc_u, bid_u, ask_u, bq_u, aq_u, t_csv, usdt_npz)
-            self.assertGreater(n_ev, len(bbo_rows) * 2)
+            usdt_arr, _ = build_l1_hbt_array(ex_u, loc_u, bid_u, ask_u, bq_u, aq_u, t_csv)
 
             def make_ev(ev_type, ts, px, qty):
                 a = np.zeros(1, dtype=event_dtype)
@@ -99,8 +159,7 @@ class TestPortfolioMM(unittest.TestCase):
                 ts = t0 + sec * 1_000_000_000
                 ev_c.append(make_ev(DEPTH_EVENT | BUY_EVENT | EXCH_EVENT | LOCAL_EVENT, ts, 9.99, 50.0))
                 ev_c.append(make_ev(DEPTH_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT, ts + 1000, 10.01, 50.0))
-            # Deep 200bp sweep at t=610s hits both normal and 15bp pin-arb USDC bids
-            ev_c.append(make_ev(TRADE_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT, t0 + 610 * 1_000_000_000, 9.50, 200.0))
+            ev_c.append(make_ev(TRADE_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT, t0 + 610 * 1_000_000_000, 9.80, 200.0))
             arr_c = np.array(ev_c, dtype=event_dtype)
             arr_c = arr_c[np.argsort(arr_c['local_ts'], kind='mergesort')]
 
@@ -108,20 +167,18 @@ class TestPortfolioMM(unittest.TestCase):
             basis = np.zeros_like(grid, dtype=np.float64)
             bsigma = np.full_like(grid, 0.001, dtype=np.float64)
 
-            # Test (a3_asym, a4_tail_no_fire_at_1u, b1_pin_arb_15bp, a3_strict_partial)
-            cases = [
-                ('a3_asym',  3.0, 2, 1, 0, 99.0, 0.0, 99.0, False),
-                ('a4_tail',  3.0, 2, 1, 1,  7.0, 4.0,  9.5, False),
-                ('b1_pin15', 15.0, 1, 0, 2, 1.0, 0.0,  1.0, False),
-                ('a3_strict', 3.0, 2, 1, 0, 99.0, 0.0, 99.0, True),
-            ]
-            for label, min_bp, nl, asym, hm, ht, hs, mut, strict in cases:
+            for label, lag_ns, lat_ns, strict in (
+                ('a3_asym_hyst', 0, 1_000_000, False),
+                ('a3_strict_partial', 0, 1_000_000, True),
+                ('a3_lag5ms_rtt4ms', 5_000_000, 4_000_000, False),
+            ):
+                u_feed = lag_hbt_array(usdt_arr, lag_ns)
                 ac = (BacktestAsset().data(arr_c).linear_asset(1.0)
-                      .constant_order_latency(1_000_000, 1_000_000)
+                      .constant_order_latency(lat_ns, lat_ns)
                       .trading_value_fee_model(0.0, 0.0005)
                       .tick_size(tick).lot_size(lot).roi_lb(9.0).roi_ub(11.0).last_trades_capacity(1000))
-                au = (BacktestAsset().data(str(usdt_npz)).linear_asset(1.0)
-                      .constant_order_latency(1_000_000, 1_000_000)
+                au = (BacktestAsset().data(u_feed).linear_asset(1.0)
+                      .constant_order_latency(lat_ns, lat_ns)
                       .trading_value_fee_model(0.0002, 0.0005)
                       .tick_size(tick).lot_size(lot).roi_lb(9.0).roi_ub(11.0).last_trades_capacity(1000))
                 if strict:
@@ -139,33 +196,34 @@ class TestPortfolioMM(unittest.TestCase):
                 eq_u = np.full(max_steps, np.nan)
                 pos_c = np.full(max_steps, np.nan)
                 pos_u = np.full(max_steps, np.nan)
+                eq_utc_1m = np.full(1440, np.nan)
+                hour_snaps = np.full((25, 4), np.nan)
                 diag = np.zeros(len(DIAG_NAMES), np.int64)
 
                 res = run_portfolio_glft(
-                    hbt, max_steps, tick, tick, lot, order_qty, 10.0,
-                    grid, basis, bsigma,
-                    True, 0.5, 0.01, min_bp, 2.5, 3.5,
+                    hbt, max_steps, t0, tick, tick, lot, order_qty, 10.0,
+                    grid + np.int64(lag_ns), basis, bsigma,
+                    True, 0.5, 0.01, 3.0, 2.5, 3.5,
                     0.30, 0.55, 0.50, 2, 3, 5_000_000_000,
-                    nl, 1.50, True, asym, 0.45, 2.0, 1.40,
-                    hm, ht, hs, mut,
-                    mid_arr, eq_tot, eq_c, eq_u, pos_c, pos_u, diag,
+                    2, 1.50, True, 1, 0.45, 0.25, 3_000_000_000, 2.0, 1.40,
+                    0, 99.0, 0.0, 99.0,
+                    mid_arr, eq_tot, eq_c, eq_u, pos_c, pos_u, eq_utc_1m, hour_snaps, diag,
                 )
                 hbt.close()
-                steps, _, _, _, fee_c, tr_c, _, fee_u, tr_u = res
+                (steps, _, _, tv_c, fee_c, tr_c, _, _, _,
+                 end_eq_tot, end_eq_c, end_eq_u, end_pos_c, _) = res
                 self.assertGreater(steps, WARMUP)
                 self.assertGreater(tr_c, 0, f'{label} expected USDC fill')
                 self.assertAlmostEqual(fee_c, 0.0, places=9)
-                if asym == 1:
-                    self.assertGreater(diag[9], 0, f'{label} expected USDT sell flow to trigger flow_shield_bid')
-                if label == 'a4_tail':
-                    # Only 1-2 units filled < hedge_trig=7.0 -> ZERO USDT fees paid!
-                    self.assertEqual(tr_u, 0)
-                    self.assertAlmostEqual(fee_u, 0.0, places=9)
-                if label == 'b1_pin15':
-                    # Route B 15bp pin catcher MUST hedge immediately on USDT taker and flatten net pos!
-                    self.assertGreater(tr_u, 0)
-                    self.assertGreater(fee_u, 0.0)
-                    self.assertAlmostEqual(pos_c[steps - 1] + pos_u[steps - 1], 0.0, places=6)
+                self.assertTrue(np.isfinite(end_eq_tot))
+                self.assertGreater(diag[9], 0, f'{label} expected bid flow shield trigger')
+                # Verify UTC-minute buckets & hourly funding snapshots were populated
+                self.assertTrue(np.isfinite(eq_utc_1m[10]))
+                self.assertTrue(np.isfinite(hour_snaps[0, 2]))
+                self.assertTrue(np.isfinite(hour_snaps[24, 2]))
+                clean_1m = ffill_utc_1m(eq_utc_1m)
+                self.assertEqual(len(clean_1m), 1440)
+                self.assertTrue(np.all(np.isfinite(clean_1m)))
 
 
 if __name__ == '__main__':

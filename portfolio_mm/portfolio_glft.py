@@ -1,18 +1,15 @@
-"""Route A v6 + Route B Benchmark: Multi-coin 0%-fee USDC MM + Microstructure Asymmetric Ladder.
+"""Route A v6.1 (Audit-Fixed): Multi-coin 0%-fee USDC MM + Hysteresis Microstructure Asymmetric Ladder.
 
-Native hftbacktest==2.4.4 dual-asset ROIVectorMarketDepthBacktest([asset_usdc_L2, asset_usdt_L1]):
-- Asset 0: Full 20-level L2 Binance USDC-M perpetual (0.0 bp maker / 5.0 bp taker at VIP0)
-- Asset 1: Exact BBO+Trades Binance USDT-M perpetual (2.0 bp maker / 5.0 bp taker at VIP0)
-
-Features:
-1. Wide 2-order queue-preserving ladder (Pass 1 exact tick match prevents cancel-rejoin).
-2. Strictly causal USDT 3-second signed trade flow imbalance (volume-gated >= $500) +
-   inventory-aware asymmetric layering:
-   - Collapses toxic/heavy side to 1 widened layer (stops waterfall double-sweeps)
-   - Preserves 2 queue-priority layers on the safe/unwinding side.
-3. Extreme-tail-only USDT hedge mode (hedge_trig=7.0 -> hedge_stop=4.0) keeping VIP0 USDT
-   fees near zero during normal regimes while capping catastrophic tail blowups.
-4. Route B deep pin-catcher benchmark (15 bp USDC quote + immediate USDT taker exit).
+Audit fixes applied (v6.1):
+- Fix #5: Final equity (end_eq_tot/c/u) & positions computed at exact same nanosecond snapshot
+          as final state_values(0/1) trading_value/fee/num_trades (zero <100ms tail mismatch).
+- Fix #6: Exact UTC hourly boundary snapshots (25 slots: 00:00..24:00 UTC) recorded for exact
+          real Binance 4h/8h historical funding rate accounting.
+- Fix #7: Fixed 1440-slot absolute UTC-minute equity array (eq_utc_1m) aligned strictly to
+          (now - day_start_ns) // 60e9 for exact multi-coin intraday portfolio DD.
+- Fix #8: 3-second hysteresis lock (enter=0.45 / exit=0.25 / hold=3.0s) on USDT 3s trade-flow
+          shield to eliminate 100ms threshold chatter and slash cxl/fill.
+- Fix #9: Clean q_skew (only blends q_net when abs(pos_u) > 0).
 """
 import math
 
@@ -33,12 +30,14 @@ MAX_BINS = 1000
 MIN_COUNT = 10
 MAX_HALF_BP = 100.0
 SPR_EMA_HALF_LIFE_S = 300.0
-FLOW_WIN_STEPS = 30                      # 3.0 seconds of USDT trade flow at 100ms
+FLOW_WIN_STEPS = 30                      # 3.0s USDT signed trade flow at 100ms
 FLOW_MIN_NOTIONAL = 500.0                # ignore tiny noise prints (< $500 / 3s)
 USDT_PASSIVE_MIN_LIFE_NS = 500_000_000
 USDT_SUBMIT_COOLDOWN_NS = 50_000_000
 MAX_LAYERS = 4
 TRACK_SLOTS = 16
+MIN_NS = 60_000_000_000
+HOUR_NS = 3_600_000_000_000
 
 DIAG_NAMES = (
     'decisions',
@@ -123,34 +122,42 @@ def compute_asym_ladder(fair_tick, q_skew, half_bid_ticks, half_ask_ticks, skew_
 
 
 @njit(cache=False)
-def asym_layer_policy(n_layers, q_c, flow_imb, asym_mode, flow_thr, inv_cap_l2, widen_mult):
-    """Determine (want_bid_layers, want_ask_layers, bid_half_mult, ask_half_mult, shield_b, shield_a).
+def update_flow_shields(now, flow_imb, flow_enter, flow_exit, hold_ns,
+                        sh_b_on, sh_b_until, sh_a_on, sh_a_until):
+    """Stateful hysteresis update for bid/ask anti-waterfall shields."""
+    if flow_imb <= -flow_enter:
+        sh_b_on = True
+        sh_b_until = now + hold_ns
+    elif sh_b_on and now >= sh_b_until and flow_imb > -flow_exit:
+        sh_b_on = False
 
-    When asym_mode == 1:
-    - Adverse sell flow (flow_imb <= -flow_thr) -> collapse bid to 1 layer & widen bid half-spread.
-    - Adverse buy flow  (flow_imb >= +flow_thr) -> collapse ask to 1 layer & widen ask half-spread.
-    - Heavy long inventory (q_c >= inv_cap_l2)  -> cap bid at 1 layer (keep 2 layers on ask unwind).
-    - Heavy short inventory (q_c <= -inv_cap_l2)-> cap ask at 1 layer (keep 2 layers on bid unwind).
-    """
+    if flow_imb >= flow_enter:
+        sh_a_on = True
+        sh_a_until = now + hold_ns
+    elif sh_a_on and now >= sh_a_until and flow_imb < flow_exit:
+        sh_a_on = False
+
+    return sh_b_on, sh_b_until, sh_a_on, sh_a_until
+
+
+@njit(cache=False)
+def asym_layer_policy(n_layers, q_c, sh_b_on, sh_a_on, asym_mode, inv_cap_l2, widen_mult):
+    """Determine (want_bid_layers, want_ask_layers, bid_half_mult, ask_half_mult)."""
     nl_b = n_layers
     nl_a = n_layers
     mb = 1.0
     ma = 1.0
-    sb = 0
-    sa = 0
     if asym_mode == 0:
-        return nl_b, nl_a, mb, ma, sb, sa
+        return nl_b, nl_a, mb, ma
 
-    if flow_imb <= -flow_thr:
+    if sh_b_on:
         if nl_b > 1:
             nl_b = 1
         mb = widen_mult
-        sb = 1
-    elif flow_imb >= flow_thr:
+    if sh_a_on:
         if nl_a > 1:
             nl_a = 1
         ma = widen_mult
-        sa = 1
 
     if inv_cap_l2 > 0.0:
         if q_c >= inv_cap_l2 - 1e-9 and nl_b > 1:
@@ -158,7 +165,7 @@ def asym_layer_policy(n_layers, q_c, flow_imb, asym_mode, flow_thr, inv_cap_l2, 
         if q_c <= -inv_cap_l2 + 1e-9 and nl_a > 1:
             nl_a = 1
 
-    return nl_b, nl_a, mb, ma, sb, sa
+    return nl_b, nl_a, mb, ma
 
 
 @njit(cache=False)
@@ -274,16 +281,17 @@ def _lookup_age(oids, times, oid, now, default_age):
 
 @njit(cache=False)
 def run_portfolio_glft(
-    hbt, max_steps, tick_c, tick_u, common_lot, order_qty, max_units,
+    hbt, max_steps, day_start_ns, tick_c, tick_u, common_lot, order_qty, max_units,
     grid_ns, basis, bsigma,
     use_usdt_fair, w_mp, gamma, min_half_bp, k_spr, k_bsig,
     threat_frac, safe_frac, hard_frac, min_tol_threat, min_tol_safe, min_life_ns,
     n_layers, layer_step_f, allow_inside,
-    asym_mode, flow_thr, inv_cap_l2, widen_mult,
+    asym_mode, flow_enter, flow_exit, shield_hold_ns, inv_cap_l2, widen_mult,
     hedge_mode, hedge_trig, hedge_stop, max_unhedged_taker,
-    out_mid, out_eq_tot, out_eq_c, out_eq_u, out_pos_c, out_pos_u, diag,
+    out_mid, out_eq_tot, out_eq_c, out_eq_u, out_pos_c, out_pos_u,
+    out_eq_utc_1m, out_hour_snaps, diag,
 ):
-    """Unified dual-asset backtest supporting Route A (wide/asym 2-order + tail hedge) & Route B."""
+    """Audit-fixed dual-asset replay with UTC-aligned portfolio buckets & funding snapshots."""
     if hbt.elapse(0) != 0:
         raise ValueError('cannot initialise dual replay')
     t0 = hbt.current_timestamp
@@ -305,13 +313,16 @@ def run_portfolio_glft(
     prev_mid_c = np.nan
     prev_mid_u_px = np.nan
 
-    # Rolling 3s USDT signed trade flow ring buffer (strictly causal)
     fb_ring = np.zeros(FLOW_WIN_STEPS, np.float64)
     fs_ring = np.zeros(FLOW_WIN_STEPS, np.float64)
     f_idx = 0
     fb_sum = 0.0
     fs_sum = 0.0
     flow_imb = 0.0
+    sh_b_on = False
+    sh_b_until = t0
+    sh_a_on = False
+    sh_a_until = t0
 
     a_hat = k_hat = sigma_slow = half = skew = 0.0
     fitted = False
@@ -389,7 +400,7 @@ def run_portfolio_glft(
             hbt.clear_last_trades(0)
             prev_mid_c = mid_c
 
-            # Accumulate causal 3s USDT trade flow imbalance
+            # Accumulate strictly causal 3s USDT signed trade flow
             bv_step = 0.0
             sv_step = 0.0
             for tr_u in hbt.last_trades(1):
@@ -406,6 +417,12 @@ def run_portfolio_glft(
             f_idx = (f_idx + 1) % FLOW_WIN_STEPS
             tot_fv = fb_sum + fs_sum
             flow_imb = ((fb_sum - fs_sum) / tot_fv) if tot_fv >= FLOW_MIN_NOTIONAL else 0.0
+
+            if asym_mode == 1:
+                sh_b_on, sh_b_until, sh_a_on, sh_a_until = update_flow_shields(
+                    now, flow_imb, flow_enter, flow_exit, shield_hold_ns,
+                    sh_b_on, sh_b_until, sh_a_on, sh_a_until,
+                )
 
             bu = hbt.depth(1)
             bb_u = bu.best_bid_tick
@@ -431,12 +448,32 @@ def run_portfolio_glft(
             mu_px = prev_mid_u_px if math.isfinite(prev_mid_u_px) else mc_px
             ec = stc.balance + stc.position * mc_px - stc.fee if math.isfinite(mc_px) else np.nan
             eu = stu.balance + stu.position * mu_px - stu.fee if math.isfinite(mu_px) else np.nan
+            etot = (ec + eu) if (math.isfinite(ec) and math.isfinite(eu)) else np.nan
+
             out_mid[n_sample] = mc_px
             out_eq_c[n_sample] = ec
             out_eq_u[n_sample] = eu
-            out_eq_tot[n_sample] = (ec + eu) if (math.isfinite(ec) and math.isfinite(eu)) else np.nan
+            out_eq_tot[n_sample] = etot
             out_pos_c[n_sample] = stc.position
             out_pos_u[n_sample] = stu.position
+
+            # Fix #7: write into absolute UTC-minute bucket (0..1439)
+            if now >= day_start_ns and math.isfinite(etot):
+                m_idx = (now - day_start_ns) // MIN_NS
+                if 0 <= m_idx < out_eq_utc_1m.shape[0]:
+                    out_eq_utc_1m[m_idx] = etot
+
+            # Fix #6: record exact UTC hourly snapshots (0..24) for real 4h/8h funding rate settlement
+            if now >= day_start_ns and math.isfinite(mc_px):
+                h_idx = (now - day_start_ns) // HOUR_NS
+                if 0 <= h_idx < out_hour_snaps.shape[0]:
+                    # Record first observation at/after each UTC hour boundary
+                    if math.isnan(out_hour_snaps[h_idx, 2]):
+                        out_hour_snaps[h_idx, 0] = stc.position
+                        out_hour_snaps[h_idx, 1] = stu.position
+                        out_hour_snaps[h_idx, 2] = mc_px
+                        out_hour_snaps[h_idx, 3] = mu_px if math.isfinite(mu_px) else mc_px
+
             n_sample += 1
             next_sample += STEP_NS
             sample_event = True
@@ -501,13 +538,10 @@ def run_portfolio_glft(
             if math.isfinite(bsigma[gp]) and bsigma[gp] > 0.0:
                 cur_bsig = bsigma[gp]
 
-        # ------------------------------------------------------------------
-        # PART 1: Asset 1 (USDT) Dynamic / Tail-Only / Pin-Arb Hedger
-        # ------------------------------------------------------------------
+        # PART 1: Asset 1 (USDT) Dynamic / Tail-Only Hedger
         if hedge_mode > 0:
             net_abs = abs(net_pos)
             net_units = net_abs / order_qty
-            # Partial tail-hedge trims excess above hedge_stop (hedge_stop=0 -> full hedge)
             target_keep = hedge_stop * order_qty
             excess_abs = net_abs - target_keep if (hedge_mode == 1 and hedge_stop > 0.0) else net_abs
             if excess_abs < 0.0:
@@ -578,9 +612,7 @@ def run_portfolio_glft(
                     oid += 1
                     diag[6] += 1
 
-        # ------------------------------------------------------------------
         # PART 2: Asset 0 (USDC) Asymmetric Microstructure Ladder MM
-        # ------------------------------------------------------------------
         mid_c = 0.5 * (bb_c + ba_c)
         mid_u_px = 0.5 * (bb_u + ba_u) * tick_u
         if use_usdt_fair:
@@ -619,13 +651,17 @@ def run_portfolio_glft(
 
         q_c = pos_c / order_qty
         q_net = net_pos / order_qty
-        q_skew = (q_net + 0.15 * q_c) if hedge_mode > 0 else q_c
+        # Fix #9: only blend q_net when USDT leg actually holds a position
+        q_skew = (q_net + 0.15 * q_c) if (hedge_mode > 0 and abs(pos_u) > 1e-12) else q_c
 
-        nl_b, nl_a, mult_b, mult_a, sh_b, sh_a = asym_layer_policy(
-            n_layers, q_c, flow_imb, asym_mode, flow_thr, inv_cap_l2, widen_mult,
+        nl_b, nl_a, mult_b, mult_a = asym_layer_policy(
+            n_layers, q_c, sh_b_on, sh_a_on, asym_mode, inv_cap_l2, widen_mult,
         )
-        diag[9] += sh_b
-        diag[10] += sh_a
+        if asym_mode == 1:
+            if sh_b_on:
+                diag[9] += 1
+            if sh_a_on:
+                diag[10] += 1
 
         half_b = base_half * mult_b
         half_a = base_half * mult_a
@@ -715,10 +751,35 @@ def run_portfolio_glft(
 
         diag[0] += 1
 
+    # Fix #5: Exact same-nanosecond end-of-replay equity & state snapshot
     stc = hbt.state_values(0)
     stu = hbt.state_values(1)
+    bc_end = hbt.depth(0)
+    bu_end = hbt.depth(1)
+    end_mc = (
+        0.5 * (bc_end.best_bid_tick + bc_end.best_ask_tick) * tick_c
+        if (bc_end.best_bid_tick > 0 and bc_end.best_ask_tick > bc_end.best_bid_tick and bc_end.best_ask_tick < 1_000_000_000)
+        else (prev_mid_c * tick_c if math.isfinite(prev_mid_c) else np.nan)
+    )
+    end_mu = (
+        0.5 * (bu_end.best_bid_tick + bu_end.best_ask_tick) * tick_u
+        if (bu_end.best_bid_tick > 0 and bu_end.best_ask_tick > bu_end.best_bid_tick and bu_end.best_ask_tick < 1_000_000_000)
+        else (prev_mid_u_px if math.isfinite(prev_mid_u_px) else end_mc)
+    )
+    end_eq_c = stc.balance + stc.position * end_mc - stc.fee if math.isfinite(end_mc) else np.nan
+    end_eq_u = stu.balance + stu.position * end_mu - stu.fee if math.isfinite(end_mu) else np.nan
+    end_eq_tot = (end_eq_c + end_eq_u) if (math.isfinite(end_eq_c) and math.isfinite(end_eq_u)) else np.nan
+
+    # Record final slot 24 (24:00 UTC) funding snapshot if not yet filled
+    if math.isfinite(end_mc) and out_hour_snaps.shape[0] > 24 and math.isnan(out_hour_snaps[24, 2]):
+        out_hour_snaps[24, 0] = stc.position
+        out_hour_snaps[24, 1] = stu.position
+        out_hour_snaps[24, 2] = end_mc
+        out_hour_snaps[24, 3] = end_mu if math.isfinite(end_mu) else end_mc
+
     return (
         n_sample, max_abs_c, max_abs_net,
         stc.trading_value, stc.fee, stc.num_trades,
         stu.trading_value, stu.fee, stu.num_trades,
+        end_eq_tot, end_eq_c, end_eq_u, stc.position, stu.position,
     )
