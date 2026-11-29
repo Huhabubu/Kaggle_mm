@@ -20,15 +20,14 @@ for _cand in (THIS_DIR.parent / 'mm' / 'code', Path('/tmp/mm/code')):
         sys.path.insert(0, str(_cand))
         break
 
-from hbt_convert import convert_fuse_parts
-from glft_signal import exact_moments_5s
+from basis_moments import NS, exact_moments_5s
+from check_okx_hft_data import SCHEMAS, extract_window
 from portfolio_glft import DIAG_NAMES, STEP_NS, WARMUP, run_portfolio_glft
-from tardis_stream import extract_window
+from tardis_segmented_hbt import convert_fuse_parts
 
 EXCHANGE = 'binance-futures'
-USDC_SCHEMAS = ('book_ticker', 'trades', 'incremental_book_L2')
+USDC_SCHEMAS = SCHEMAS
 USDT_SCHEMAS = ('book_ticker', 'trades')
-NS = 1_000_000_000
 STEPS_PER_HOUR = 36_000
 MAX_ROWS = 60_000_000
 LATENCY_NS = 1_000_000
