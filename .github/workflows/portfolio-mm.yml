@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'portfolio_mm/**'
-      - '.github/workflows/portfolio-mm.yml'
+      - "portfolio_mm/**"
+      - ".github/workflows/portfolio-mm.yml"
   workflow_dispatch:
     inputs:
       symbols:
@@ -18,83 +18,120 @@ on:
         description: 'Replay hours per day'
         default: '24'
 
+permissions:
+  contents: read
+
+env:
+  MM_SHA: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
+  HOURS: ${{ github.event.inputs.hours || '24' }}
+
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      symbols: ${{ steps.cfg.outputs.symbols }}
+      days: ${{ steps.cfg.outputs.days }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Huhabubu/mm
-          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
-          path: mm
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
-      - run: python portfolio_mm/test_portfolio_mm.py
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Unit & E2E smoke tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: python portfolio_mm/test_portfolio_mm.py
+      - id: cfg
+        shell: bash
+        env:
+          IN_SYMS: ${{ github.event.inputs.symbols || '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]' }}
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]' }}
+        run: |
+          echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
+          echo "days=$IN_DAYS" >> "$GITHUB_OUTPUT"
 
   backtest:
     needs: test
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: 12
       matrix:
-        symbol: ${{ fromJSON(inputs.symbols || '["HBARUSDC","BIOUSDC","PNUTUSDC","ORDIUSDC","NEOUSDC","BOMEUSDC"]') }}
-        day: ${{ fromJSON(inputs.days || '["2026-07-01","2026-09-01","2026-10-01","2026-11-01"]') }}
+        symbol: ${{ fromJSON(needs.test.outputs.symbols) }}
+        day: ${{ fromJSON(needs.test.outputs.days) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Huhabubu/mm
-          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
-          path: mm
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
-      - name: Run Route A v6 + Route B dual-asset backtest
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
+      - name: Route A v6 + Route B (${{ matrix.symbol }} ${{ matrix.day }})
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
         run: |
+          set -euo pipefail
+          mkdir -p out
           python -u portfolio_mm/portfolio_task.py \
             --symbol "${{ matrix.symbol }}" \
             --day "${{ matrix.day }}" \
-            --hours "${{ inputs.hours || '24' }}" \
-            --work /tmp/port_work \
+            --hours "$HOURS" \
+            --work "$RUNNER_TEMP/port_work" \
             --out "out/port_${{ matrix.symbol }}_${{ matrix.day }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: port-${{ matrix.symbol }}-${{ matrix.day }}
           path: out/
-          retention-days: 14
+          if-no-files-found: warn
+          retention-days: 30
 
   aggregate:
-    needs: backtest
-    if: always()
+    needs: [test, backtest]
+    if: always() && needs.test.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Huhabubu/mm
-          ref: 1bc0e4f33ddb30357f2e57ebff8cc7e439945755
-          path: mm
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.MM_SHA }}
+          path: mm_src
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q numpy pandas numba hftbacktest==2.4.4
+      - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
       - uses: actions/download-artifact@v4
         with:
           pattern: port-*
           path: all
-      - run: |
+          merge-multiple: true
+      - name: Aggregate multi-coin portfolio
+        env:
+          PYTHONPATH: ${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
+        run: |
+          set -euo pipefail
           python portfolio_mm/portfolio_task.py --aggregate all --out summary.json | tee summary.md
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
