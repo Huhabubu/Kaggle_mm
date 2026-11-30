@@ -80,6 +80,34 @@ spread_arb_engine/
 
 ---
 
+### 2.3 高频基建与低延迟工程规范（V1 必做 vs V2 扩容）
+
+结合行业高频做市基建基准与我们在 `tokyo-arb-az4`（`i-0ab843c5eb6652f27`）上的实测校准，以下工程铁律纳入本策略开发标准：
+
+#### A. 延迟基准对齐（`tokyo-arb-az4` 实测 vs 行业标准）
+* **行业东京 `apne1-az4` 合约基线**：`Futures P50 (local_ts - T) = 1.3 ~ 1.8 ms`。
+* **当前实盘机 `tokyo-arb-az4` 实测**：
+  * 单流 C++ `btcusdt@bookTicker`：`local_ts - T` P50 = **`1.329 ms`**（`min 0.52 ms`，TCP `291 µs`）——**已达标并处于基线最下沿**；
+  * `ws-fapi` 下单口：最优 P50 = **`0.786 ms`**，4-IP 均速 **`0.880 ms`**（全 IP `< 0.97 ms`）；
+  * 昨晚 80 条流合并单连接 Python 探针 P50 升至 `2.41 ms`，原因是单连接塞入 80 流；实盘精简至 **9–13 条流 + C++20 零拷贝 + 双轨订阅** 后目标稳控在 **`1.3 ~ 1.6 ms`**。
+
+#### B. V1 阶段必做的 5 条低延迟铁律
+1. **零堆分配热路径（Zero-Allocation Hot Path）**：系统启动时一次性预分配订单对象池、定长环形缓冲（RingBuffer）、JSON 解析缓冲与 WS 发送缓冲；**盘中交易热路径严禁任何临时 `new` / `malloc` / 容器动态扩容**（彻底消除内存碎片与分配器锁抖动）。
+2. **零拷贝 JSON 解析（Zero-Copy Codec）**：行情与私有回报采用 `simdjson`（On-Demand 原地扫描）或定制零拷贝字段解析器，仅提取 `s / b / B / a / A / T / u / X / l / L` 必要字段，不构建 DOM 树，单条解析压至 `< 10 µs`。
+3. **双轨行情订阅（Dual-Feed Redundancy）**：对同一组 9–13 条 `bookTicker` 建立 **2 条独立 TLS/WS 连接**（优先绑定不同的低延迟 `fstream` 入口 IP），按 symbol 维护最新 `updateId (u)` 去重——**哪条先到用哪条，后到直接丢弃**；单线抖动、丢包或 24h 主动轮换重连时实现零中断无缝接管，显著削平 P95/P99 尾延迟。
+4. **单进程无锁 SPSC RingBuffer + CPU 绑核**：V1 仅跑单策略 4–6 币，采用单进程多线程架构（`IO 行情线程` → 无锁 SPSC `RingBuffer` → `策略核心线程` → 无锁 `RingBuffer` → `异步审计落盘线程`），比跨进程 IPC 更轻更快，且将 IO 与策略线程分别绑定不同物理/逻辑核（`pthread_setaffinity_np`），避免上下文切换与缓存失效。
+5. **下单连接池预热保活**：`ws-fapi` 主/备两条长连接在启动时完成 TLS 握手与心跳保活（定时 ping 防 NAT 断流），指令生成后直接写入预分配帧缓冲裸发，禁止发单瞬间临时建连。
+
+#### C. 行情通道选型：`@bookTicker` vs `@depth@0ms`
+* **V1（纯 L1 BBO 足够）**：主行情统一用 `<sym>@bookTicker`（币安合约原生事件驱动无节流推送，包体最小、极端波动下 BBO 通常比 L2 更快）。
+* **V2（需要 L2 多档深度 / `TD_NEXT_BOOK_LEVEL` / 队列深度估计）**：可叠加非公开档位 `<sym>@depth@0ms`（事件驱动增量 L2），但**必须严格实现 `U / u / pu` 序列号连续性校验**（任何 `pu != prev_u` 断号立刻作废本地簿并重建快照），并知悉极端插针行情下币安服务端仍可能动态合包。
+
+#### D. V2 资金扩容后再上的 2 项基础设施升级（V1 预留接口，不过度工程化）
+1. **网卡与公网 IP 物理分离（ENI + EIP Separation）**：配置文件预留 `md_bind_ip` 与 `order_bind_ip` 绑定参数。V1 单机仅 9–13 条流（`< 1 MB/s` vs `12.5 Gbps` 网卡），无拥堵风险；V2 扩至多策略/大资金时，为行情与发单分别绑定独立 ENI/EIP，防止极端行情收包洪水拖垮发单队列。
+2. **宿主机升配（`c7i-flex.large` → `c7i.xlarge` / `c8i.xlarge`）**：当前免费抵扣金与 `$11.3` 起步阶段用 `c7i-flex.large`（2 vCPU / 4 GB）完全够用；盈利加仓后迁至非 `-flex` 独占 CPU 的 `c7i.xlarge` / `c8i.xlarge`（4 vCPU / 8 GB，更大 L3 缓存、消除共享核长尾抖动），仍在 `apne1-az4` 按同口径 Hunting 选机。
+
+---
+
 ## 3. 核心数学模型与定价规则
 
 ### 3.1 订阅清单（极简低延迟）
@@ -163,6 +191,23 @@ stateDiagram-v2
   1. **1ms 内**立刻切换状态为 `TRIGGERED_CANCEL_OTHERS`，向所有其余在途预埋单并发下发 `order.cancel`（包括成交币的另一侧挂单！）；
   2. 若万一在撤单在途的 `1ms` 极小窗口内，出现**第 2 个币也同时成交**：状态机支持将所有非零持仓纳入 `ExitManager` 依次/并行按同一套被动退出规则清零，在**全账户所有币持仓全部归零之前，严禁回到 `ARMED_PREMINE`**；
   3. 撤单返回 `-2011 Unknown order sent` 时，沿用 `reverse_tri_arb` 的权威对账规则：立即 `order.status` 查询终态，绝不盲目假定已撤单。
+
+---
+
+### 4.2 单笔订单严格生命周期状态机（零灰色地带）
+
+除全局槽位状态机外，**每一张挂单**都必须维护独立且不可跳步的严格状态机：
+
+```text
+IDLE → PENDING_NEW → NEW → PARTIALLY_FILLED → FILLED (终态)
+                  ↘        ↘                 ↘
+               REJECTED   PENDING_CANCEL ──→ CANCELED / EXPIRED (终态)
+                                 ↘
+                           UNKNOWN_RECONCILING (触发 fail-closed 权威对账)
+```
+
+* **严禁灰色地带**：`PENDING_NEW` 或 `PENDING_CANCEL` 期间绝不允许假设订单已生效或已撤销；在撤单回报确认前，`PARTIALLY_FILLED / FILLED` 仍可能到达，状态机必须优先认领成交。
+* **断网 / 超时 / `-2011` 兜底**：任何单子超过 `order_ack_timeout_ms`（如 `2000 ms`）未收到 ACK/终态，或撤单返回 `-2011`，立即转入 `UNKNOWN_RECONCILING` → 暂停一切新开仓 → 调用 `order.status` + `positionRisk` 收敛到交易所权威终态，无法调和则直接触发 `HALTED`（宁停机不裸奔）。
 
 ---
 
