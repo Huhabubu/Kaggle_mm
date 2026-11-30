@@ -336,9 +336,9 @@ class Gate0Runner:
         for b in TARGET_BASES:
             streams.append(f"{b.lower()}usdc@bookTicker")
             streams.append(f"{b.lower()}usdt@bookTicker")
-        url = "wss://fstream.binance.com/stream?streams=" + "/".join(streams)
+        url = "wss://fstream.binance.com/public/stream?streams=" + "/".join(streams)
         print(f"[info] {utc_iso()} starting Gate0 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 4 pit accounts)", flush=True)
-        agg_url = "wss://fstream.binance.com/stream?streams=" + "/".join(f"{b.lower()}usdc@aggTrade" for b in TARGET_BASES)
+        agg_url = "wss://fstream.binance.com/market/stream?streams=" + "/".join(f"{b.lower()}usdc@aggTrade" for b in TARGET_BASES)
         tasks = [
             asyncio.create_task(self.ws_track(0, url)),
             asyncio.create_task(self.ws_track(1, url)),
