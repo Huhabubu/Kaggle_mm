@@ -89,6 +89,8 @@ class Gate0Runner:
         self.dedup_dropped = 0
         self.reconnects = [0, 0]
         self.total_msgs = 0
+        self.agg_trades = 0
+        self.agg_reconnects = 0
         self.win_msgs = 0
         self.win_lags = deque(maxlen=20000)
         self.win_procs = deque(maxlen=20000)
@@ -130,6 +132,8 @@ class Gate0Runner:
             "active_streams": len(self.seen_streams),
             "expected_streams": len(TARGET_BASES) * 2 + 1,
             "total_unique_msgs": self.total_msgs,
+            "usdc_agg_trades": self.agg_trades,
+            "agg_reconnects": self.agg_reconnects,
             "dedup_dropped": self.dedup_dropped,
             "track_wins": {"track0": self.track_wins[0], "track1": self.track_wins[1]},
             "reconnects": {"track0": self.reconnects[0], "track1": self.reconnects[1]},
@@ -247,6 +251,39 @@ class Gate0Runner:
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
 
+    async def agg_trade_loop(self, url: str) -> None:
+        backoff = 1.0
+        while not self.stop_event.is_set():
+            try:
+                async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_queue=2048, close_timeout=5) as ws:
+                    backoff = 1.0
+                    print(f"[info] {utc_iso()} agg_track connected (6 *usdc@aggTrade streams for exact fill matching)", flush=True)
+                    while not self.stop_event.is_set():
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        obj = json_loads(raw)
+                        d = obj.get("data")
+                        if not d:
+                            continue
+                        meta = self.sym_map.get(d.get("s"))
+                        if not meta or not meta[1]:
+                            continue
+                        base = meta[0]
+                        px = float(d["p"])
+                        mono_ms = time.monotonic() * 1000.0
+                        self.agg_trades += 1
+                        for acc in self.accounts:
+                            acc.on_agg_trade(base, px, mono_ms, self.btc_ret_2s)
+            except Exception as exc:
+                if self.stop_event.is_set():
+                    break
+                self.agg_reconnects += 1
+                print(f"[warn] {utc_iso()} agg_track err ({exc}); retry {backoff:.1f}s", file=sys.stderr, flush=True)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
+
     async def timer_and_health_loop(self) -> None:
         last_gc = time.monotonic()
         last_health = time.monotonic()
@@ -276,7 +313,8 @@ class Gate0Runner:
                     "track0_wins": self.track_wins[0], "track1_wins": self.track_wins[1],
                     "lag_ms_p50": pct(lags, 0.5), "lag_ms_p95": pct(lags, 0.95), "lag_ms_p99": pct(lags, 0.99),
                     "proc_us_p50": pct(procs, 0.5), "proc_us_p99": pct(procs, 0.99),
-                    "reconnects": sum(self.reconnects),
+                    "usdc_agg_trades": self.agg_trades,
+                    "reconnects": sum(self.reconnects) + self.agg_reconnects,
                     "cycles_by_acc": {a.name: a.cycles_total for a in self.accounts},
                     "disk_free_mb": round(self._disk_free_mb(), 1),
                     "rss_mb": round(self._rss_mb(), 1),
@@ -300,9 +338,11 @@ class Gate0Runner:
             streams.append(f"{b.lower()}usdt@bookTicker")
         url = "wss://fstream.binance.com/stream?streams=" + "/".join(streams)
         print(f"[info] {utc_iso()} starting Gate0 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 4 pit accounts)", flush=True)
+        agg_url = "wss://fstream.binance.com/stream?streams=" + "/".join(f"{b.lower()}usdc@aggTrade" for b in TARGET_BASES)
         tasks = [
             asyncio.create_task(self.ws_track(0, url)),
             asyncio.create_task(self.ws_track(1, url)),
+            asyncio.create_task(self.agg_trade_loop(agg_url)),
             asyncio.create_task(self.timer_and_health_loop()),
         ]
         await self.stop_event.wait()
