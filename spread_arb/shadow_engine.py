@@ -1,8 +1,8 @@
-"""Gate 0 Shadow Simulator core pricing, toxicity guard, single-slot FSM, and 3-stage ExitManager.
+"""Gate 0 v2 Shadow Simulator core pricing, toxicity guard, single-slot FSM, and 3-stage ExitManager.
 
-Implements spread_arb/STRATEGY_DEV_SPEC.md (v1.0-dev-spec) with conservative fill modeling:
-- +2ms wire latency on both order placement (with Post-Only GTX check) and cancels.
-- Queue-tail trade-through fill rule with anti-inside-spread false-fill guard.
+Implements spread_arb/STRATEGY_DEV_SPEC.md with calibrated wire latency (0.5ms),
+causal exchange-timestamp & directional @trade matching, tick-adaptive Stage 3A/3B
+thresholds, dual 3s markout metrics, and a 5th calm-exit control group.
 """
 from __future__ import annotations
 
@@ -16,13 +16,14 @@ FALLBACK_TICKS = {
     "ETHFI": 1e-4, "BIO": 1e-5, "HYPE": 1e-3,
 }
 PIT_CONFIGS = (
-    ("pit_6bp", 6.0, 3.5),
-    ("pit_8bp", 8.0, 5.5),
-    ("pit_10bp", 10.0, 7.5),
-    ("pit_12bp", 12.0, 9.5),
+    ("pit_6bp", 6.0, 3.5, True),
+    ("pit_8bp", 8.0, 5.5, True),
+    ("pit_10bp", 10.0, 7.5, True),
+    ("pit_12bp", 12.0, 9.5, True),
+    ("pit_8bp_calm_exit", 8.0, 5.5, False),
 )
 
-WIRE_LAT_MS = 2.0
+WIRE_LAT_MS = 0.5
 NOTIONAL_USD = 6.0
 INIT_CAPITAL_USD = 11.3
 MIN_USDC_SPREAD_BP = 6.0
@@ -103,6 +104,9 @@ class PairMarket:
         self.u_ret_win = ReturnWindow(2000.0)
         self.u_ret_2s = self.ban_buy_until = self.ban_sell_until = 0.0
 
+    def latest_exch_T(self) -> float:
+        return max(self.c_T, self.u_T)
+
     def update_basis(self, mono_ms: float) -> None:
         if self.c_bid <= 0.0 or self.u_bid <= 0.0:
             return
@@ -138,9 +142,10 @@ class PairMarket:
 
 class SimOrder:
     __slots__ = ("base", "side", "px", "placed_mono", "active_at", "cancel_at",
-                 "activated", "ref_bid", "ref_ask", "stage")
+                 "activated", "ref_bid", "ref_ask", "stage", "min_exch_T")
 
-    def __init__(self, base: str, side: str, px: float, mono_ms: float, stage: str = "PREMINE"):
+    def __init__(self, base: str, side: str, px: float, mono_ms: float,
+                 stage: str = "PREMINE", min_exch_T: float = 0.0):
         self.base, self.side, self.px = base, side, px
         self.placed_mono = mono_ms
         self.active_at = mono_ms + WIRE_LAT_MS
@@ -148,6 +153,7 @@ class SimOrder:
         self.activated = False
         self.ref_bid = self.ref_ask = 0.0
         self.stage = stage
+        self.min_exch_T = min_exch_T
 
 
 class Position:
@@ -156,7 +162,7 @@ class Position:
         "qty", "notional_usd", "pit_at_fill_bp", "c_spread_at_fill_bp",
         "usdt_2s_at_fill", "btc_2s_at_fill", "entry_mid0",
         "stage", "exit_order", "last_exit_quote_mono",
-        "concurrent_second_fill", "mid_3s_bp",
+        "concurrent_second_fill", "fill_to_mid_3s_bp", "mid0_to_mid_3s_bp",
     )
 
     def __init__(self, cycle_id: int, base: str, side: str, entry_px: float, mono_ms: float,
@@ -173,13 +179,16 @@ class Position:
         self.exit_order: SimOrder | None = None
         self.last_exit_quote_mono = 0.0
         self.concurrent_second_fill = 0
-        self.mid_3s_bp: float | None = None
+        self.fill_to_mid_3s_bp: float | None = None
+        self.mid0_to_mid_3s_bp: float | None = None
 
 
 class ShadowAccount:
-    def __init__(self, name: str, pit_bp: float, min_safe_bp: float, markets: dict[str, PairMarket], on_cycle):
+    def __init__(self, name: str, pit_bp: float, min_safe_bp: float,
+                 markets: dict[str, PairMarket], on_cycle, enable_s3a_loss: bool = True):
         self.name, self.pit_bp, self.min_safe_bp = name, pit_bp, min_safe_bp
         self.markets, self.on_cycle = markets, on_cycle
+        self.enable_s3a_loss = enable_s3a_loss
         self.state = "WARMUP"
         self.premines: dict[tuple[str, str], SimOrder] = {}
         self.pos: Position | None = None
@@ -195,9 +204,11 @@ class ShadowAccount:
         self.concurrent_collisions = self.cycles_total = self.wins = 0
         self.pnl_bps: list[float] = []
         self.hold_ms_list: list[float] = []
+        self.fill_m3_list: list[float] = []
+        self.mid0_m3_list: list[float] = []
         self.stage_stats: dict[str, list[float]] = defaultdict(list)
         self.sym_stats: dict[str, list[float]] = defaultdict(list)
-        self.pending_markouts: deque[tuple[float, dict, str, float, float]] = deque()
+        self.pending_markouts: deque[tuple[float, dict, str, float, float, float]] = deque()
 
     def _activate_and_check_fill(self, order: SimOrder, pm: PairMarket, mono_ms: float) -> str:
         if order.cancel_at > 0.0 and mono_ms >= order.cancel_at:
@@ -211,8 +222,8 @@ class ShadowAccount:
             order.activated = True
             order.ref_bid = min(order.px, pm.c_bid) if order.side == "BUY" else pm.c_bid
             order.ref_ask = max(order.px, pm.c_ask) if order.side == "SELL" else pm.c_ask
+            order.min_exch_T = max(order.min_exch_T, pm.c_T)
             return "ACTIVE"
-        # On bookTicker alone, ONLY true book-cross proves fill (MM quote cancels never cause false fills!)
         if order.side == "BUY":
             if pm.c_ask <= order.px:
                 return "FILLED"
@@ -220,46 +231,6 @@ class ShadowAccount:
             if pm.c_bid >= order.px:
                 return "FILLED"
         return "ACTIVE"
-
-    def _trade_fills_order(self, order: SimOrder, trade_px: float, mono_ms: float) -> bool:
-        if not order.activated or (order.cancel_at > 0.0 and mono_ms >= order.cancel_at):
-            return False
-        if order.side == "BUY":
-            return trade_px < order.px or (order.px > order.ref_bid and trade_px <= order.px)
-        return trade_px > order.px or (order.px < order.ref_ask and trade_px >= order.px)
-
-    def _handle_entry_fill(self, base: str, side: str, order: SimOrder, pm: PairMarket, mono_ms: float, btc_ret_2s: float) -> None:
-        if self.pos is None:
-            fb, fa, _ = pm.fair()
-            pit_fill = ((fb - order.px) / fb * 1e4) if side == "BUY" else ((order.px - fa) / fa * 1e4)
-            cid = self.next_cycle_id
-            self.next_cycle_id += 1
-            self.pos = Position(
-                cid, base, "LONG" if side == "BUY" else "SHORT", order.px, mono_ms,
-                pit_fill, pm.c_spread_bp(), pm.u_ret_2s, btc_ret_2s, 0.5 * (pm.c_bid + pm.c_ask),
-            )
-            self.state = "EXIT_STAGE1"
-            self._cancel_all_premines(mono_ms)
-            exit_side = "SELL" if self.pos.side == "LONG" else "BUY"
-            self.pos.exit_order = SimOrder(base, exit_side, self._compute_exit_target(self.pos, pm, "STAGE1"), mono_ms, "STAGE1")
-            self.pos.last_exit_quote_mono = mono_ms
-        else:
-            self.concurrent_collisions += 1
-            self.pos.concurrent_second_fill += 1
-
-    def on_agg_trade(self, base: str, trade_px: float, mono_ms: float, btc_ret_2s: float) -> None:
-        pm = self.markets[base]
-        if self.pos is not None and self.pos.base == base and self.pos.exit_order is not None:
-            eo = self.pos.exit_order
-            if self._trade_fills_order(eo, trade_px, mono_ms):
-                self._close_position(self.pos, eo.px, f"{eo.stage}_GTX", 0.0, mono_ms)
-                return
-        for side in ("BUY", "SELL"):
-            key = (base, side)
-            order = self.premines.get(key)
-            if order is not None and self._trade_fills_order(order, trade_px, mono_ms):
-                del self.premines[key]
-                self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s)
 
     def _cancel_order(self, order: SimOrder, mono_ms: float) -> None:
         if order.cancel_at == 0.0:
@@ -293,6 +264,58 @@ class ShadowAccount:
         if stage == "STAGE2":
             return min(round(pm.c_ask - pm.tick, pm.dec), floor_tick(max(pm.c_bid, fair_mid), pm.tick, pm.dec))
         return round(pm.c_ask - pm.tick, pm.dec)
+
+    def _trade_fills_order(self, order: SimOrder, trade_px: float, is_buyer_maker: bool,
+                           trade_T: float, mono_ms: float) -> bool:
+        if not order.activated or (order.cancel_at > 0.0 and mono_ms >= order.cancel_at):
+            return False
+        if trade_T > 0.0 and order.min_exch_T > 0.0 and trade_T < order.min_exch_T:
+            return False
+        if order.side == "BUY":
+            if not is_buyer_maker:
+                return False
+            return trade_px < order.px or (order.px > order.ref_bid and trade_px <= order.px)
+        if is_buyer_maker:
+            return False
+        return trade_px > order.px or (order.px < order.ref_ask and trade_px >= order.px)
+
+    def _handle_entry_fill(self, base: str, side: str, order: SimOrder, pm: PairMarket,
+                           mono_ms: float, btc_ret_2s: float) -> None:
+        if self.pos is None:
+            fb, fa, _ = pm.fair()
+            pit_fill = ((fb - order.px) / fb * 1e4) if side == "BUY" else ((order.px - fa) / fa * 1e4)
+            cid = self.next_cycle_id
+            self.next_cycle_id += 1
+            self.pos = Position(
+                cid, base, "LONG" if side == "BUY" else "SHORT", order.px, mono_ms,
+                pit_fill, pm.c_spread_bp(), pm.u_ret_2s, btc_ret_2s, 0.5 * (pm.c_bid + pm.c_ask),
+            )
+            self.state = "EXIT_STAGE1"
+            self._cancel_all_premines(mono_ms)
+            exit_side = "SELL" if self.pos.side == "LONG" else "BUY"
+            self.pos.exit_order = SimOrder(
+                base, exit_side, self._compute_exit_target(self.pos, pm, "STAGE1"),
+                mono_ms, "STAGE1", pm.latest_exch_T(),
+            )
+            self.pos.last_exit_quote_mono = mono_ms
+        else:
+            self.concurrent_collisions += 1
+            self.pos.concurrent_second_fill += 1
+
+    def on_trade(self, base: str, trade_px: float, is_buyer_maker: bool, trade_T: float,
+                 mono_ms: float, btc_ret_2s: float) -> None:
+        pm = self.markets[base]
+        if self.pos is not None and self.pos.base == base and self.pos.exit_order is not None:
+            eo = self.pos.exit_order
+            if self._trade_fills_order(eo, trade_px, is_buyer_maker, trade_T, mono_ms):
+                self._close_position(self.pos, eo.px, f"{eo.stage}_GTX", 0.0, mono_ms)
+                return
+        for side in ("BUY", "SELL"):
+            key = (base, side)
+            order = self.premines.get(key)
+            if order is not None and self._trade_fills_order(order, trade_px, is_buyer_maker, trade_T, mono_ms):
+                del self.premines[key]
+                self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s)
 
     def _close_position(self, pos: Position, exit_px: float, exit_stage: str, fee_bp: float, mono_ms: float) -> None:
         s = 1.0 if pos.side == "LONG" else -1.0
@@ -342,23 +365,33 @@ class ShadowAccount:
             "c_spread_at_fill_bp": pos.c_spread_at_fill_bp,
             "usdt_2s_ret_bp": pos.usdt_2s_at_fill, "btc_2s_ret_bp": pos.btc_2s_at_fill,
             "exit_stage": exit_stage, "concurrent_second_fill": pos.concurrent_second_fill,
-            "entry_mid_3s_markout_bp": pos.mid_3s_bp,
+            "fill_to_mid_3s_bp": pos.fill_to_mid_3s_bp,
+            "mid0_to_mid_3s_bp": pos.mid0_to_mid_3s_bp,
             "gross_pnl_bp": round(gross_bp, 3), "net_pnl_bp": round(net_bp, 3),
             "net_pnl_usdc": round(net_usd, 6),
         }
-        if pos.mid_3s_bp is None and (mono_ms - pos.entry_mono) < 3000.0:
-            self.pending_markouts.append((pos.entry_mono + 3000.0, rec, pos.base, s, pos.entry_mid0))
+        if (pos.fill_to_mid_3s_bp is None or pos.mid0_to_mid_3s_bp is None) and (mono_ms - pos.entry_mono) < 3000.0:
+            self.pending_markouts.append((pos.entry_mono + 3000.0, rec, pos.base, s, pos.entry_px, pos.entry_mid0))
         else:
+            if pos.fill_to_mid_3s_bp is not None:
+                self.fill_m3_list.append(pos.fill_to_mid_3s_bp)
+            if pos.mid0_to_mid_3s_bp is not None:
+                self.mid0_m3_list.append(pos.mid0_to_mid_3s_bp)
             self.on_cycle(rec)
         self.pos = None
         self.state = "ARMED_PREMINE"
 
     def flush_markouts(self, mono_ms: float) -> None:
         while self.pending_markouts and self.pending_markouts[0][0] <= mono_ms:
-            _, rec, base, s, mid0 = self.pending_markouts.popleft()
+            _, rec, base, s, epx, mid0 = self.pending_markouts.popleft()
             pm = self.markets[base]
             cmid = 0.5 * (pm.c_bid + pm.c_ask)
-            rec["entry_mid_3s_markout_bp"] = round(s * (cmid - mid0) / mid0 * 1e4, 3) if mid0 > 0 else 0.0
+            fm3 = round(s * (cmid - epx) / epx * 1e4, 3) if epx > 0 else 0.0
+            mm3 = round(s * (cmid - mid0) / mid0 * 1e4, 3) if mid0 > 0 else 0.0
+            rec["fill_to_mid_3s_bp"] = fm3
+            rec["mid0_to_mid_3s_bp"] = mm3
+            self.fill_m3_list.append(fm3)
+            self.mid0_m3_list.append(mm3)
             self.on_cycle(rec)
 
     def on_btc_toxic(self, mono_ms: float, btc_ret_2s: float) -> None:
@@ -416,11 +449,11 @@ class ShadowAccount:
                       else max(pm.c_ask, ceil_tick(fa * (1.0 + self.pit_bp * 1e-4), pm.tick, pm.dec)))
 
             if order is None:
-                self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE")
+                self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE", pm.latest_exch_T())
                 continue
             if order.cancel_at > 0.0:
                 if mono_ms >= order.cancel_at:
-                    self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE")
+                    self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE", pm.latest_exch_T())
                 continue
 
             cushion = ((fb - order.px) / fb * 1e4) if side == "BUY" else ((order.px - fa) / fa * 1e4)
@@ -435,9 +468,10 @@ class ShadowAccount:
     def _manage_position(self, pos: Position, pm: PairMarket, is_usdc: bool, mono_ms: float) -> None:
         hold_s = (mono_ms - pos.entry_mono) * 1e-3
         s = 1.0 if pos.side == "LONG" else -1.0
-        if pos.mid_3s_bp is None and hold_s >= 3.0:
+        if pos.fill_to_mid_3s_bp is None and hold_s >= 3.0:
             cmid = 0.5 * (pm.c_bid + pm.c_ask)
-            pos.mid_3s_bp = round(s * (cmid - pos.entry_mid0) / pos.entry_mid0 * 1e4, 3)
+            pos.fill_to_mid_3s_bp = round(s * (cmid - pos.entry_px) / pos.entry_px * 1e4, 3)
+            pos.mid0_to_mid_3s_bp = round(s * (cmid - pos.entry_mid0) / pos.entry_mid0 * 1e4, 3)
 
         if is_usdc and pos.exit_order is not None:
             st = self._activate_and_check_fill(pos.exit_order, pm, mono_ms)
@@ -449,14 +483,18 @@ class ShadowAccount:
 
         _, _, fair_mid = pm.fair()
         unrl_bp = s * (fair_mid - pos.entry_px) / pos.entry_px * 1e4
-        if unrl_bp <= STAGE3B_LOSS_BP or hold_s >= STAGE3B_TIMEOUT_SEC:
+        tick_bp = pm.tick / pos.entry_px * 1e4
+        s3b_thr = min(STAGE3B_LOSS_BP, -5.5 * tick_bp)
+        s3a_thr = min(STAGE3A_LOSS_BP, -3.5 * tick_bp)
+
+        if unrl_bp <= s3b_thr or hold_s >= STAGE3B_TIMEOUT_SEC:
             exit_px = pm.c_bid if pos.side == "LONG" else pm.c_ask
-            self._close_position(pos, exit_px, "STAGE3B_HARD_STOP" if unrl_bp <= STAGE3B_LOSS_BP else "STAGE3B_TIMEOUT", TAKER_FEE_BP, mono_ms)
+            self._close_position(pos, exit_px, "STAGE3B_HARD_STOP" if unrl_bp <= s3b_thr else "STAGE3B_TIMEOUT", TAKER_FEE_BP, mono_ms)
             return
 
         new_stage = pos.stage
         if pos.stage != "STAGE3A":
-            if unrl_bp <= STAGE3A_LOSS_BP or hold_s >= STAGE2_SEC:
+            if (self.enable_s3a_loss and unrl_bp <= s3a_thr) or hold_s >= STAGE2_SEC:
                 new_stage = "STAGE3A"
             elif hold_s >= STAGE1_SEC:
                 new_stage = "STAGE2"
@@ -467,12 +505,12 @@ class ShadowAccount:
         exit_side = "SELL" if pos.side == "LONG" else "BUY"
         target = self._compute_exit_target(pos, pm, pos.stage)
         if pos.exit_order is None:
-            pos.exit_order = SimOrder(pos.base, exit_side, target, mono_ms, pos.stage)
+            pos.exit_order = SimOrder(pos.base, exit_side, target, mono_ms, pos.stage, pm.latest_exch_T())
             pos.last_exit_quote_mono = mono_ms
             return
         if pos.exit_order.cancel_at > 0.0:
             if mono_ms >= pos.exit_order.cancel_at:
-                pos.exit_order = SimOrder(pos.base, exit_side, target, mono_ms, pos.stage)
+                pos.exit_order = SimOrder(pos.base, exit_side, target, mono_ms, pos.stage, pm.latest_exch_T())
                 pos.last_exit_quote_mono = mono_ms
             return
 
@@ -507,8 +545,11 @@ class ShadowAccount:
         s2 = len(self.stage_stats.get("STAGE2_GTX", []))
         s3a = len(self.stage_stats.get("STAGE3A_GTX", []))
         s3b = len(self.stage_stats.get("STAGE3B_HARD_STOP", [])) + len(self.stage_stats.get("STAGE3B_TIMEOUT", []))
+        fm3_mean = round(sum(self.fill_m3_list) / len(self.fill_m3_list), 2) if self.fill_m3_list else 0.0
+        mm3_mean = round(sum(self.mid0_m3_list) / len(self.mid0_m3_list), 2) if self.mid0_m3_list else 0.0
         return {
             "pit_bp": self.pit_bp, "min_safe_bp": self.min_safe_bp,
+            "enable_s3a_loss": self.enable_s3a_loss,
             "state": self.state, "active_premines": len(self.premines),
             "open_pos": f"{self.pos.base}:{self.pos.side}({self.pos.stage})" if self.pos else None,
             "cycles": n, "cycles_per_hour": round(n / max(1e-4, elapsed_h), 1),
@@ -517,6 +558,8 @@ class ShadowAccount:
             "equity_usdc": round(self.equity, 5), "max_dd_usdc": round(self.max_dd, 5),
             "net_pnl_bp_mean": round(sum(self.pnl_bps) / n, 2) if n else 0.0,
             "net_pnl_bp_p50": pct(self.pnl_bps, 0.5),
+            "fill_to_mid_3s_mean_bp": fm3_mean,
+            "mid0_to_mid_3s_mean_bp": mm3_mean,
             "hold_ms_p50": pct(self.hold_ms_list, 0.5), "hold_ms_p90": pct(self.hold_ms_list, 0.9),
             "stage12_passive_pct": round((s1 + s2) / n * 100, 1) if n else 0.0,
             "stage3a_escape_pct": round(s3a / n * 100, 1) if n else 0.0,

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Gate 0 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
+"""Gate 0 v2 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
 
-Subscribes to 13 Binance Futures bookTicker streams (PNUT, KAITO, BOME, ETHFI, BIO, HYPE
-USDC+USDT + BTCUSDT) over 2 independent dual-track WS connections deduplicated by updateId (u),
-and drives 4 parallel single-slot shadow accounts (pit_6bp, pit_8bp, pit_10bp, pit_12bp).
+Subscribes to 19 Binance Futures /public/stream feeds over 2 dual-track WS connections
+(13 bookTicker + 6 *usdc@trade, deduplicated per symbol by u / tradeId t in strict
+exchange FIFO order) and records compressed raw_stream.jsonl.gz for offline replay.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import gc
+import gzip
 import os
 import resource
 import shutil
@@ -84,13 +85,15 @@ class Gate0Runner:
         self.btc_ban_sell = 0.0
 
         self.last_u: dict[str, int] = {}
+        self.last_trade_id: dict[str, int] = {}
         self.seen_streams: set[str] = set()
+        self.seen_trade_streams: set[str] = set()
         self.track_wins = [0, 0]
         self.dedup_dropped = 0
         self.reconnects = [0, 0]
         self.total_msgs = 0
-        self.agg_trades = 0
-        self.agg_reconnects = 0
+        self.usdc_trades = 0
+        self.raw_written = 0
         self.win_msgs = 0
         self.win_lags = deque(maxlen=20000)
         self.win_procs = deque(maxlen=20000)
@@ -101,11 +104,13 @@ class Gate0Runner:
         self.disk_paused = False
         self.written_cycles = 0
 
+        self.raw_gz_path = self.out_dir / "raw_stream.jsonl.gz"
+        self.raw_gz = gzip.open(self.raw_gz_path, "at", encoding="utf-8", compresslevel=6)
         self.cycles_fp = open(self.out_dir / "cycles.jsonl", "a", encoding="utf-8", buffering=1)
         self.health_fp = open(self.out_dir / "health.jsonl", "a", encoding="utf-8", buffering=1)
         self.accounts = [
-            ShadowAccount(name, pit, safe, self.markets, self._write_cycle)
-            for name, pit, safe in PIT_CONFIGS
+            ShadowAccount(name, pit, safe, self.markets, self._write_cycle, enable_s3a)
+            for name, pit, safe, enable_s3a in PIT_CONFIGS
         ]
 
     def _disk_free_mb(self) -> float:
@@ -114,12 +119,28 @@ class Gate0Runner:
     def _rss_mb(self) -> float:
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
+    def _raw_gz_mb(self) -> float:
+        try:
+            return round(self.raw_gz_path.stat().st_size / (1024 * 1024), 2)
+        except OSError:
+            return 0.0
+
+    def _record_raw(self, arr: list) -> None:
+        if self.disk_paused:
+            return
+        self.raw_written += 1
+        if self.raw_written % 5000 == 0 and self._disk_free_mb() < 1024.0:
+            self.disk_paused = True
+            print("[warn] free disk < 1024MB, pausing raw & cycles writes", file=sys.stderr, flush=True)
+            return
+        self.raw_gz.write(json_dumps(arr) + "\n")
+
     def _write_cycle(self, rec: dict) -> None:
         self.written_cycles += 1
         if not self.disk_paused:
             if self.written_cycles % 100 == 0 and self._disk_free_mb() < 1024.0:
                 self.disk_paused = True
-                print("[warn] free disk < 1024MB, pausing cycles.jsonl writes", file=sys.stderr, flush=True)
+                print("[warn] free disk < 1024MB, pausing writes", file=sys.stderr, flush=True)
             else:
                 self.cycles_fp.write(json_dumps(rec) + "\n")
 
@@ -131,12 +152,13 @@ class Gate0Runner:
             "elapsed_hours": round(elapsed_h, 3),
             "active_streams": len(self.seen_streams),
             "expected_streams": len(TARGET_BASES) * 2 + 1,
+            "active_trade_streams": len(self.seen_trade_streams),
             "total_unique_msgs": self.total_msgs,
-            "usdc_agg_trades": self.agg_trades,
-            "agg_reconnects": self.agg_reconnects,
+            "usdc_trades": self.usdc_trades,
             "dedup_dropped": self.dedup_dropped,
             "track_wins": {"track0": self.track_wins[0], "track1": self.track_wins[1]},
             "reconnects": {"track0": self.reconnects[0], "track1": self.reconnects[1]},
+            "raw_gz_mb": self._raw_gz_mb(),
             "disk_free_mb": round(self._disk_free_mb(), 1),
             "rss_mb": round(self._rss_mb(), 1),
             "accounts": {acc.name: acc.summary_dict(elapsed_h) for acc in self.accounts},
@@ -153,6 +175,43 @@ class Gate0Runner:
         if not d:
             return
         sym = d.get("s")
+        if not sym:
+            return
+
+        now_wall_ms = time.time() * 1000.0
+        mono_ms = time.monotonic() * 1000.0
+        exch_T = float(d.get("T") or d.get("E") or 0.0)
+
+        # 1. Exact per-fill *usdc@trade frames on the SAME socket
+        if d.get("e") == "trade":
+            tid = int(d.get("t", 0))
+            if tid <= self.last_trade_id.get(sym, 0):
+                self.dedup_dropped += 1
+                return
+            self.last_trade_id[sym] = tid
+            self.seen_trade_streams.add(sym)
+            self.track_wins[track_id] += 1
+            self.usdc_trades += 1
+            self.win_msgs += 1
+            if exch_T > 0.0:
+                lag = now_wall_ms - exch_T
+                if -50.0 < lag < 10000.0:
+                    self.win_lags.append(lag)
+
+            is_bm = bool(d["m"])
+            self._record_raw([round(mono_ms, 3), round(now_wall_ms, 3), "T", sym, tid, int(exch_T), d["p"], d["q"], 1 if is_bm else 0])
+            meta = self.sym_map.get(sym)
+            if meta and meta[1]:
+                base = meta[0]
+                px = float(d["p"])
+                for acc in self.accounts:
+                    acc.on_trade(base, px, is_bm, exch_T, mono_ms, self.btc_ret_2s)
+            self.win_procs.append((time.perf_counter_ns() - t_enter) * 1e-3)
+            return
+
+        # 2. @bookTicker frames
+        if "b" not in d:
+            return
         u = int(d.get("u", 0))
         if u <= self.last_u.get(sym, 0):
             self.dedup_dropped += 1
@@ -162,15 +221,12 @@ class Gate0Runner:
         self.track_wins[track_id] += 1
         self.total_msgs += 1
         self.win_msgs += 1
-
-        now_wall_ms = time.time() * 1000.0
-        mono_ms = time.monotonic() * 1000.0
-        exch_T = float(d.get("T") or d.get("E") or 0.0)
         if exch_T > 0.0:
             lag = now_wall_ms - exch_T
             if -50.0 < lag < 10000.0:
                 self.win_lags.append(lag)
 
+        self._record_raw([round(mono_ms, 3), round(now_wall_ms, 3), "B", sym, u, int(exch_T), d["b"], d["B"], d["a"], d["A"]])
         bid, bqty, ask, aqty = float(d["b"]), float(d["B"]), float(d["a"]), float(d["A"])
 
         if sym == "BTCUSDT":
@@ -251,39 +307,6 @@ class Gate0Runner:
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
 
-    async def agg_trade_loop(self, url: str) -> None:
-        backoff = 1.0
-        while not self.stop_event.is_set():
-            try:
-                async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_queue=2048, close_timeout=5) as ws:
-                    backoff = 1.0
-                    print(f"[info] {utc_iso()} agg_track connected (6 *usdc@aggTrade streams for exact fill matching)", flush=True)
-                    while not self.stop_event.is_set():
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
-                        except asyncio.TimeoutError:
-                            continue
-                        obj = json_loads(raw)
-                        d = obj.get("data")
-                        if not d:
-                            continue
-                        meta = self.sym_map.get(d.get("s"))
-                        if not meta or not meta[1]:
-                            continue
-                        base = meta[0]
-                        px = float(d["p"])
-                        mono_ms = time.monotonic() * 1000.0
-                        self.agg_trades += 1
-                        for acc in self.accounts:
-                            acc.on_agg_trade(base, px, mono_ms, self.btc_ret_2s)
-            except Exception as exc:
-                if self.stop_event.is_set():
-                    break
-                self.agg_reconnects += 1
-                print(f"[warn] {utc_iso()} agg_track err ({exc}); retry {backoff:.1f}s", file=sys.stderr, flush=True)
-                await asyncio.sleep(backoff)
-                backoff = min(30.0, backoff * 2.0)
-
     async def timer_and_health_loop(self) -> None:
         last_gc = time.monotonic()
         last_health = time.monotonic()
@@ -300,6 +323,7 @@ class Gate0Runner:
             if now_s - last_health >= 60.0:
                 dt = now_s - last_health
                 last_health = now_s
+                self.raw_gz.flush()
                 lags = list(self.win_lags)
                 procs = list(self.win_procs)
                 self.win_lags.clear()
@@ -309,13 +333,15 @@ class Gate0Runner:
                 row = {
                     "ts_utc": utc_iso(), "mps": mps,
                     "active_streams": len(self.seen_streams),
+                    "active_trade_streams": len(self.seen_trade_streams),
                     "dedup_dropped": self.dedup_dropped,
                     "track0_wins": self.track_wins[0], "track1_wins": self.track_wins[1],
+                    "usdc_trades": self.usdc_trades,
                     "lag_ms_p50": pct(lags, 0.5), "lag_ms_p95": pct(lags, 0.95), "lag_ms_p99": pct(lags, 0.99),
                     "proc_us_p50": pct(procs, 0.5), "proc_us_p99": pct(procs, 0.99),
-                    "usdc_agg_trades": self.agg_trades,
-                    "reconnects": sum(self.reconnects) + self.agg_reconnects,
+                    "reconnects": sum(self.reconnects),
                     "cycles_by_acc": {a.name: a.cycles_total for a in self.accounts},
+                    "raw_gz_mb": self._raw_gz_mb(),
                     "disk_free_mb": round(self._disk_free_mb(), 1),
                     "rss_mb": round(self._rss_mb(), 1),
                 }
@@ -332,31 +358,31 @@ class Gate0Runner:
                 loop.add_signal_handler(sig, self.stop_event.set)
             except NotImplementedError:
                 pass
-        streams = ["btcusdt@bookTicker"]
-        for b in TARGET_BASES:
-            streams.append(f"{b.lower()}usdc@bookTicker")
-            streams.append(f"{b.lower()}usdt@bookTicker")
+        streams = ["btcusdt@bookTicker"] + [
+            s for b in TARGET_BASES
+            for s in (f"{b.lower()}usdc@bookTicker", f"{b.lower()}usdt@bookTicker", f"{b.lower()}usdc@trade")
+        ]
         url = "wss://fstream.binance.com/public/stream?streams=" + "/".join(streams)
-        print(f"[info] {utc_iso()} starting Gate0 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 4 pit accounts)", flush=True)
-        agg_url = "wss://fstream.binance.com/market/stream?streams=" + "/".join(f"{b.lower()}usdc@aggTrade" for b in TARGET_BASES)
+        print(f"[info] {utc_iso()} starting Gate0 v2 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 5 accounts, raw tape enabled)", flush=True)
         tasks = [
             asyncio.create_task(self.ws_track(0, url)),
             asyncio.create_task(self.ws_track(1, url)),
-            asyncio.create_task(self.agg_trade_loop(agg_url)),
             asyncio.create_task(self.timer_and_health_loop()),
         ]
         await self.stop_event.wait()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.raw_gz.flush()
         self.write_summary()
+        self.raw_gz.close()
         self.cycles_fp.close()
         self.health_fp.close()
         print(f"[info] {utc_iso()} clean shutdown", flush=True)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gate 0 Closed-Loop Shadow Simulator")
+    ap = argparse.ArgumentParser(description="Gate 0 v2 Closed-Loop Shadow Simulator")
     ap.add_argument("--out-dir", default="/opt/spread_probe/data/shadow_gate0_20261130")
     ap.add_argument("--warmup-seconds", type=float, default=60.0)
     ap.add_argument("--duration-hours", type=float, default=0.0, help="0 = run indefinitely")
