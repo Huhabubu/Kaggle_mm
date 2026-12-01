@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic offline replayer for Gate 0 raw_stream.jsonl.gz tapes."""
+"""Deterministic offline replayer for Gate 0 raw_stream.jsonl.gz tapes (supports both 6-coin and Golden-8)."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,6 @@ import gzip
 import json as _json
 import zlib
 from collections import defaultdict
-from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -27,9 +26,11 @@ except ImportError:
 
 from shadow_engine import (
     BTC_TOX_BP, BTC_TOX_CD_MS, FALLBACK_TICKS, PIT_CONFIGS,
-    TARGET_BASES, USDT_TOX_BP, USDT_TOX_CD_MS,
-    PairMarket, ReturnWindow, ShadowAccount, pct, tick_decimals,
+    USDT_TOX_BP, USDT_TOX_CD_MS, PairMarket, ReturnWindow, ShadowAccount,
+    pct, tick_decimals,
 )
+
+ALL_KNOWN_BASES = tuple(FALLBACK_TICKS.keys())
 
 
 def _summarize_cycles(cycles: list[dict], elapsed_h: float, template: dict) -> dict:
@@ -70,9 +71,9 @@ def _summarize_cycles(cycles: list[dict], elapsed_h: float, template: dict) -> d
 
 
 def replay_stream(lines, warmup_seconds: float = 60.0) -> tuple[dict, list[dict]]:
-    markets = {b: PairMarket(b, FALLBACK_TICKS[b], tick_decimals(FALLBACK_TICKS[b])) for b in TARGET_BASES}
+    markets = {b: PairMarket(b, FALLBACK_TICKS[b], tick_decimals(FALLBACK_TICKS[b])) for b in ALL_KNOWN_BASES}
     sym_map = {}
-    for b in TARGET_BASES:
+    for b in ALL_KNOWN_BASES:
         sym_map[f"{b}USDC"] = (b, True)
         sym_map[f"{b}USDT"] = (b, False)
 
@@ -86,8 +87,8 @@ def replay_stream(lines, warmup_seconds: float = 60.0) -> tuple[dict, list[dict]
         cycles_by_acc[rec["account"]].append(rec)
 
     accounts = [
-        ShadowAccount(name, pit, safe, markets, _on_cycle, enable_s3a)
-        for name, pit, safe, enable_s3a in PIT_CONFIGS
+        ShadowAccount(name, pit, safe, markets, _on_cycle, enable_s3a, enable_vac)
+        for name, pit, safe, enable_s3a, enable_vac in PIT_CONFIGS
     ]
 
     warmup_ms = warmup_seconds * 1000.0
@@ -200,7 +201,7 @@ def replay_stream(lines, warmup_seconds: float = 60.0) -> tuple[dict, list[dict]
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline deterministic replayer for raw_stream.jsonl.gz")
-    ap.add_argument("--raw", default="/opt/spread_probe/data/shadow_gate0_20261130/raw_stream.jsonl.gz")
+    ap.add_argument("--raw", default="/opt/spread_probe/data/shadow_gate0_golden8_20261201/raw_stream.jsonl.gz")
     ap.add_argument("--warmup-seconds", type=float, default=60.0)
     ap.add_argument("--out-summary", default="")
     ap.add_argument("--out-cycles", default="")

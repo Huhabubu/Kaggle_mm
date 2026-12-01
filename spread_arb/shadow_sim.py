@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Gate 0 v2.1 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
+"""Gate 0 v2.2 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
 
-Subscribes to 19 Binance Futures /public/stream feeds over 2 dual-track WS connections
-(13 bookTicker + 6 *usdc@trade, deduplicated per symbol by u / tradeId t) and records
+Subscribes to 25 Binance Futures /public/stream feeds over 2 dual-track WS connections
+(17 bookTicker + 8 *usdc@trade for the 8-coin Golden Basket + BTCUSDT) and records
 compressed raw_stream.jsonl.gz for deterministic offline replay.
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ from shadow_engine import (
 
 
 def fetch_ticks(bases: tuple[str, ...]) -> dict[str, tuple[float, int]]:
-    ticks = dict(FALLBACK_TICKS)
+    ticks = {b: FALLBACK_TICKS[b] for b in bases}
     try:
         raw = urllib.request.urlopen("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=10).read()
         info = json_loads(raw)
@@ -113,8 +113,8 @@ class Gate0Runner:
         self.cycles_fp = open(self.out_dir / "cycles.jsonl", "a", encoding="utf-8", buffering=1)
         self.health_fp = open(self.out_dir / "health.jsonl", "a", encoding="utf-8", buffering=1)
         self.accounts = [
-            ShadowAccount(name, pit, safe, self.markets, self._write_cycle, enable_s3a)
-            for name, pit, safe, enable_s3a in PIT_CONFIGS
+            ShadowAccount(name, pit, safe, self.markets, self._write_cycle, enable_s3a, enable_vac)
+            for name, pit, safe, enable_s3a, enable_vac in PIT_CONFIGS
         ]
 
     def _disk_free_mb(self) -> float:
@@ -385,7 +385,7 @@ class Gate0Runner:
             for s in (f"{b.lower()}usdc@bookTicker", f"{b.lower()}usdt@bookTicker", f"{b.lower()}usdc@trade")
         ]
         url = "wss://fstream.binance.com/public/stream?streams=" + "/".join(streams)
-        print(f"[info] {utc_iso()} starting Gate0 v2.1 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 5 accounts, raw tape enabled)", flush=True)
+        print(f"[info] {utc_iso()} starting Gate0 v2.2 Golden-8 Shadow Sim ({len(streams)} streams x 2 dual-tracks, {len(self.accounts)} accounts, vacuum guard + raw tape enabled)", flush=True)
         tasks = [
             asyncio.create_task(self.ws_track(0, url)),
             asyncio.create_task(self.ws_track(1, url)),
@@ -404,8 +404,8 @@ class Gate0Runner:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gate 0 v2.1 Closed-Loop Shadow Simulator")
-    ap.add_argument("--out-dir", default="/opt/spread_probe/data/shadow_gate0_20261130")
+    ap = argparse.ArgumentParser(description="Gate 0 v2.2 Golden-8 Closed-Loop Shadow Simulator")
+    ap.add_argument("--out-dir", default="/opt/spread_probe/data/shadow_gate0_golden8_20261201")
     ap.add_argument("--warmup-seconds", type=float, default=60.0)
     ap.add_argument("--duration-hours", type=float, default=0.0, help="0 = run indefinitely")
     args = ap.parse_args()

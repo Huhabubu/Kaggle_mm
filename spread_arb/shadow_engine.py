@@ -1,9 +1,9 @@
-"""Gate 0 v2.1 Shadow Simulator core pricing, toxicity guard, single-slot FSM, and 3-stage ExitManager.
+"""Gate 0 v2.2 Shadow Simulator core pricing, toxicity + vacuum guard, single-slot FSM, and 3-stage ExitManager.
 
-Fixes GPT audit causal & deterministic timing findings:
-1. Propagates fill_exch_T into STAGE1 exit orders and enforces causal pm.c_T >= min_exch_T on bookTicker checks.
-2. Separates event-time order advancement (_advance_orders_for_base / advance_time) from fill checks.
-3. Records exit-time quote ages & stale_quote_at_exit flags for feed-interruption auditing.
+Upgrades from v2.1:
+- 8-Coin Golden Universe (ETHFI, TIA, HBAR, NEAR, HYPE, ENA, ARB, LTC) while preserving legacy ticks for replay.
+- Order-Book Vacuum Guard (c_spread > 20bp, u_spread > max(1.8*tick_bp, 4.5bp), or |basis_dev| > 9bp) + 300ms S3B debounce.
+- 6th control group pit_8bp_raw_ctrl (enable_vac_guard=False) to A/B test the Vacuum Guard live.
 """
 from __future__ import annotations
 
@@ -11,23 +11,30 @@ import math
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 
-TARGET_BASES = ("PNUT", "KAITO", "BOME", "ETHFI", "BIO", "HYPE")
+TARGET_BASES = ("ETHFI", "TIA", "HBAR", "NEAR", "HYPE", "ENA", "ARB", "LTC")
 FALLBACK_TICKS = {
-    "PNUT": 1e-5, "KAITO": 1e-4, "BOME": 1e-7,
-    "ETHFI": 1e-4, "BIO": 1e-5, "HYPE": 1e-3,
+    "ETHFI": 1e-4, "TIA": 1e-4, "HBAR": 1e-5, "NEAR": 1e-3,
+    "HYPE": 1e-3, "ENA": 1e-5, "ARB": 1e-5, "LTC": 1e-2,
+    "PNUT": 1e-5, "KAITO": 1e-4, "BOME": 1e-7, "BIO": 1e-5,
 }
 PIT_CONFIGS = (
-    ("pit_6bp", 6.0, 3.5, True),
-    ("pit_8bp", 8.0, 5.5, True),
-    ("pit_10bp", 10.0, 7.5, True),
-    ("pit_12bp", 12.0, 9.5, True),
-    ("pit_8bp_calm_exit", 8.0, 5.5, False),
+    ("pit_6bp", 6.0, 3.5, True, True),
+    ("pit_8bp", 8.0, 5.5, True, True),
+    ("pit_10bp", 10.0, 7.5, True, True),
+    ("pit_12bp", 12.0, 9.5, True, True),
+    ("pit_8bp_calm_exit", 8.0, 5.5, False, True),
+    ("pit_8bp_raw_ctrl", 8.0, 5.5, True, False),
 )
 
 WIRE_LAT_MS = 0.5
 NOTIONAL_USD = 6.0
 INIT_CAPITAL_USD = 11.3
 MIN_USDC_SPREAD_BP = 6.0
+MAX_USDC_SPREAD_BP = 20.0
+MAX_USDT_SPREAD_BP_FLOOR = 4.5
+MAX_USDT_SPREAD_TICK_MULT = 1.8
+MAX_BASIS_DEV_BP = 9.0
+S3B_MIN_HOLD_MS = 300.0
 REPRICE_DRIFT_BP = 4.0
 MIN_REQUOTE_MS = 1000.0
 USDT_TOX_BP = 5.0
@@ -140,6 +147,28 @@ class PairMarket:
         mid = 0.5 * (self.c_bid + self.c_ask)
         return (self.c_ask - self.c_bid) / mid * 1e4 if mid > 0.0 else 0.0
 
+    def u_spread_bp(self) -> float:
+        mid = 0.5 * (self.u_bid + self.u_ask)
+        return (self.u_ask - self.u_bid) / mid * 1e4 if mid > 0.0 else 0.0
+
+    def basis_dev_bp(self) -> float:
+        c_mid = 0.5 * (self.c_bid + self.c_ask)
+        u_mid = 0.5 * (self.u_bid + self.u_ask)
+        if c_mid <= 0.0 or u_mid <= 0.0:
+            return 0.0
+        return abs((c_mid / u_mid - 1.0) * 1e4 - self.basis60)
+
+    def is_vacuum(self) -> bool:
+        c_spr = self.c_spread_bp()
+        u_mid = 0.5 * (self.u_bid + self.u_ask)
+        u_tick_bp = (self.tick / u_mid * 1e4) if u_mid > 0.0 else 0.0
+        u_spr = self.u_spread_bp()
+        return (
+            c_spr > MAX_USDC_SPREAD_BP
+            or u_spr > max(MAX_USDT_SPREAD_TICK_MULT * u_tick_bp, MAX_USDT_SPREAD_BP_FLOOR)
+            or self.basis_dev_bp() > MAX_BASIS_DEV_BP
+        )
+
 
 class SimOrder:
     __slots__ = ("base", "side", "px", "placed_mono", "active_at", "cancel_at",
@@ -186,10 +215,12 @@ class Position:
 
 class ShadowAccount:
     def __init__(self, name: str, pit_bp: float, min_safe_bp: float,
-                 markets: dict[str, PairMarket], on_cycle, enable_s3a_loss: bool = True):
+                 markets: dict[str, PairMarket], on_cycle,
+                 enable_s3a_loss: bool = True, enable_vac_guard: bool = True):
         self.name, self.pit_bp, self.min_safe_bp = name, pit_bp, min_safe_bp
         self.markets, self.on_cycle = markets, on_cycle
         self.enable_s3a_loss = enable_s3a_loss
+        self.enable_vac_guard = enable_vac_guard
         self.state = "WARMUP"
         self.premines: dict[tuple[str, str], SimOrder] = {}
         self.pos: Position | None = None
@@ -201,7 +232,7 @@ class ShadowAccount:
         self.max_dd = 0.0
         self.consec_hard_stops = 0
         self.would_halt_daily_loss = self.would_halt_3_hard_stops = 0
-        self.gtx_rejects = self.tox_cancels = self.safety_cancels = self.requotes = 0
+        self.gtx_rejects = self.tox_cancels = self.vac_cancels = self.safety_cancels = self.requotes = 0
         self.concurrent_collisions = self.cycles_total = self.wins = self.stale_exits = 0
         self.pnl_bps: list[float] = []
         self.hold_ms_list: list[float] = []
@@ -469,6 +500,7 @@ class ShadowAccount:
         fb, fa, _ = pm.fair()
         spr = pm.c_spread_bp()
         in_sym_cd = mono_ms < self.sym_cd_until[base]
+        vac = self.enable_vac_guard and pm.is_vacuum()
         for side in ("BUY", "SELL"):
             key = (base, side)
             order = self.premines.get(key)
@@ -481,6 +513,11 @@ class ShadowAccount:
                 if order is not None and order.cancel_at == 0.0:
                     self._cancel_order(order, mono_ms)
                     self.tox_cancels += 1
+                continue
+            if vac:
+                if order is not None and order.cancel_at == 0.0:
+                    self._cancel_order(order, mono_ms)
+                    self.vac_cancels += 1
                 continue
 
             target = (min(pm.c_bid, floor_tick(fb * (1.0 - self.pit_bp * 1e-4), pm.tick, pm.dec))
@@ -503,7 +540,8 @@ class ShadowAccount:
                 self.requotes += 1
 
     def _manage_position(self, pos: Position, pm: PairMarket, is_usdc: bool, mono_ms: float) -> None:
-        hold_s = (mono_ms - pos.entry_mono) * 1e-3
+        hold_ms = mono_ms - pos.entry_mono
+        hold_s = hold_ms * 1e-3
         s = 1.0 if pos.side == "LONG" else -1.0
         if pos.fill_to_mid_3s_bp is None and hold_s >= 3.0:
             cmid = 0.5 * (pm.c_bid + pm.c_ask)
@@ -523,9 +561,10 @@ class ShadowAccount:
         s3b_thr = min(STAGE3B_LOSS_BP, -5.5 * tick_bp)
         s3a_thr = min(STAGE3A_LOSS_BP, -3.5 * tick_bp)
 
-        if unrl_bp <= s3b_thr or hold_s >= STAGE3B_TIMEOUT_SEC:
+        can_s3b_loss = (not self.enable_vac_guard) or (hold_ms >= S3B_MIN_HOLD_MS)
+        if (can_s3b_loss and unrl_bp <= s3b_thr) or hold_s >= STAGE3B_TIMEOUT_SEC:
             exit_px = pm.c_bid if pos.side == "LONG" else pm.c_ask
-            self._close_position(pos, exit_px, "STAGE3B_HARD_STOP" if unrl_bp <= s3b_thr else "STAGE3B_TIMEOUT", TAKER_FEE_BP, mono_ms)
+            self._close_position(pos, exit_px, "STAGE3B_HARD_STOP" if (can_s3b_loss and unrl_bp <= s3b_thr) else "STAGE3B_TIMEOUT", TAKER_FEE_BP, mono_ms)
             return
 
         new_stage = pos.stage
@@ -572,6 +611,7 @@ class ShadowAccount:
         return {
             "pit_bp": self.pit_bp, "min_safe_bp": self.min_safe_bp,
             "enable_s3a_loss": self.enable_s3a_loss,
+            "enable_vac_guard": self.enable_vac_guard,
             "state": self.state, "active_premines": len(self.premines),
             "open_pos": f"{self.pos.base}:{self.pos.side}({self.pos.stage})" if self.pos else None,
             "cycles": n, "cycles_per_hour": round(n / max(1e-4, elapsed_h), 1),
@@ -589,14 +629,14 @@ class ShadowAccount:
             "stages": {k: st_info(k) for k in ("STAGE1_GTX", "STAGE2_GTX", "STAGE3A_GTX", "STAGE3B_HARD_STOP", "STAGE3B_TIMEOUT")},
             "ops": {
                 "gtx_rejects": self.gtx_rejects, "tox_cancels": self.tox_cancels,
-                "safety_cancels": self.safety_cancels, "requotes": self.requotes,
-                "concurrent_collisions": self.concurrent_collisions,
+                "vac_cancels": self.vac_cancels, "safety_cancels": self.safety_cancels,
+                "requotes": self.requotes, "concurrent_collisions": self.concurrent_collisions,
                 "stale_exits": self.stale_exits,
                 "would_halt_daily_loss": self.would_halt_daily_loss,
                 "would_halt_3_hard_stops": self.would_halt_3_hard_stops,
             },
             "by_symbol": {
                 b: {"n": len(v), "mean_bp": round(sum(v) / len(v), 2), "sum_usdc": round(sum(v) * NOTIONAL_USD * 1e-4, 4)}
-                for b in TARGET_BASES if (v := self.sym_stats.get(b))
+                for b in sorted(self.sym_stats) if (v := self.sym_stats.get(b))
             },
         }
