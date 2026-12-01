@@ -1,8 +1,9 @@
-"""Gate 0 v2 Shadow Simulator core pricing, toxicity guard, single-slot FSM, and 3-stage ExitManager.
+"""Gate 0 v2.1 Shadow Simulator core pricing, toxicity guard, single-slot FSM, and 3-stage ExitManager.
 
-Implements spread_arb/STRATEGY_DEV_SPEC.md with calibrated wire latency (0.5ms),
-causal exchange-timestamp & directional @trade matching, tick-adaptive Stage 3A/3B
-thresholds, dual 3s markout metrics, and a 5th calm-exit control group.
+Fixes GPT audit causal & deterministic timing findings:
+1. Propagates fill_exch_T into STAGE1 exit orders and enforces causal pm.c_T >= min_exch_T on bookTicker checks.
+2. Separates event-time order advancement (_advance_orders_for_base / advance_time) from fill checks.
+3. Records exit-time quote ages & stale_quote_at_exit flags for feed-interruption auditing.
 """
 from __future__ import annotations
 
@@ -90,7 +91,7 @@ class PairMarket:
     __slots__ = (
         "base", "tick", "dec",
         "c_bid", "c_bqty", "c_ask", "c_aqty", "c_mono", "c_T",
-        "u_bid", "u_bqty", "u_ask", "u_aqty", "u_mono", "u_T",
+        "u_bid", "u_bqty", "u_ask", "u_aqty", "u_mono", "u_T", "t_T",
         "basis60", "last_basis_mono", "first_pair_mono", "pair_updates",
         "u_ret_win", "u_ret_2s", "ban_buy_until", "ban_sell_until",
     )
@@ -98,14 +99,14 @@ class PairMarket:
     def __init__(self, base: str, tick: float, dec: int):
         self.base, self.tick, self.dec = base, tick, dec
         self.c_bid = self.c_bqty = self.c_ask = self.c_aqty = self.c_mono = self.c_T = 0.0
-        self.u_bid = self.u_bqty = self.u_ask = self.u_aqty = self.u_mono = self.u_T = 0.0
+        self.u_bid = self.u_bqty = self.u_ask = self.u_aqty = self.u_mono = self.u_T = self.t_T = 0.0
         self.basis60 = self.last_basis_mono = self.first_pair_mono = 0.0
         self.pair_updates = 0
         self.u_ret_win = ReturnWindow(2000.0)
         self.u_ret_2s = self.ban_buy_until = self.ban_sell_until = 0.0
 
     def latest_exch_T(self) -> float:
-        return max(self.c_T, self.u_T)
+        return max(self.c_T, self.u_T, self.t_T)
 
     def update_basis(self, mono_ms: float) -> None:
         if self.c_bid <= 0.0 or self.u_bid <= 0.0:
@@ -201,7 +202,7 @@ class ShadowAccount:
         self.consec_hard_stops = 0
         self.would_halt_daily_loss = self.would_halt_3_hard_stops = 0
         self.gtx_rejects = self.tox_cancels = self.safety_cancels = self.requotes = 0
-        self.concurrent_collisions = self.cycles_total = self.wins = 0
+        self.concurrent_collisions = self.cycles_total = self.wins = self.stale_exits = 0
         self.pnl_bps: list[float] = []
         self.hold_ms_list: list[float] = []
         self.fill_m3_list: list[float] = []
@@ -210,27 +211,58 @@ class ShadowAccount:
         self.sym_stats: dict[str, list[float]] = defaultdict(list)
         self.pending_markouts: deque[tuple[float, dict, str, float, float, float]] = deque()
 
-    def _activate_and_check_fill(self, order: SimOrder, pm: PairMarket, mono_ms: float) -> str:
+    def _advance_single_order(self, order: SimOrder, pm: PairMarket, mono_ms: float) -> str:
         if order.cancel_at > 0.0 and mono_ms >= order.cancel_at:
             return "CANCELED"
         if not order.activated:
             if mono_ms < order.active_at:
                 return "PENDING"
-            if (order.side == "BUY" and order.px >= pm.c_ask) or (order.side == "SELL" and order.px <= pm.c_bid):
+            c_fresh = (
+                pm.c_bid > 0.0 and pm.c_ask > 0.0
+                and (pm.c_T <= 0.0 or order.min_exch_T <= 0.0 or pm.c_T >= order.min_exch_T)
+            )
+            if c_fresh and ((order.side == "BUY" and order.px >= pm.c_ask) or (order.side == "SELL" and order.px <= pm.c_bid)):
                 self.gtx_rejects += 1
                 return "REJECTED"
             order.activated = True
-            order.ref_bid = min(order.px, pm.c_bid) if order.side == "BUY" else pm.c_bid
-            order.ref_ask = max(order.px, pm.c_ask) if order.side == "SELL" else pm.c_ask
-            order.min_exch_T = max(order.min_exch_T, pm.c_T)
-            return "ACTIVE"
-        if order.side == "BUY":
-            if pm.c_ask <= order.px:
-                return "FILLED"
-        else:
-            if pm.c_bid >= order.px:
-                return "FILLED"
+            if c_fresh:
+                order.ref_bid = min(order.px, pm.c_bid) if order.side == "BUY" else pm.c_bid
+                order.ref_ask = max(order.px, pm.c_ask) if order.side == "SELL" else pm.c_ask
+                order.min_exch_T = max(order.min_exch_T, pm.c_T)
+            else:
+                order.ref_bid = order.px
+                order.ref_ask = order.px
         return "ACTIVE"
+
+    def _book_fills_order(self, order: SimOrder, pm: PairMarket, mono_ms: float) -> bool:
+        if not order.activated or (order.cancel_at > 0.0 and mono_ms >= order.cancel_at):
+            return False
+        if pm.c_T > 0.0 and order.min_exch_T > 0.0 and pm.c_T < order.min_exch_T:
+            return False
+        if order.side == "BUY":
+            return pm.c_ask > 0.0 and pm.c_ask <= order.px
+        return pm.c_bid > 0.0 and pm.c_bid >= order.px
+
+    def _advance_orders_for_base(self, base: str, mono_ms: float) -> None:
+        pm = self.markets[base]
+        for side in ("BUY", "SELL"):
+            key = (base, side)
+            order = self.premines.get(key)
+            if order is not None and self._advance_single_order(order, pm, mono_ms) in ("CANCELED", "REJECTED"):
+                del self.premines[key]
+        if self.pos is not None and self.pos.base == base and self.pos.exit_order is not None:
+            if self._advance_single_order(self.pos.exit_order, pm, mono_ms) in ("CANCELED", "REJECTED"):
+                self.pos.exit_order = None
+
+    def advance_time(self, mono_ms: float, base: str | None = None) -> None:
+        if base is not None:
+            self._advance_orders_for_base(base, mono_ms)
+            return
+        bases = {k[0] for k in self.premines}
+        if self.pos is not None:
+            bases.add(self.pos.base)
+        for b in bases:
+            self._advance_orders_for_base(b, mono_ms)
 
     def _cancel_order(self, order: SimOrder, mono_ms: float) -> None:
         if order.cancel_at == 0.0:
@@ -280,7 +312,7 @@ class ShadowAccount:
         return trade_px > order.px or (order.px < order.ref_ask and trade_px >= order.px)
 
     def _handle_entry_fill(self, base: str, side: str, order: SimOrder, pm: PairMarket,
-                           mono_ms: float, btc_ret_2s: float) -> None:
+                           mono_ms: float, btc_ret_2s: float, fill_exch_T: float = 0.0) -> None:
         if self.pos is None:
             fb, fa, _ = pm.fair()
             pit_fill = ((fb - order.px) / fb * 1e4) if side == "BUY" else ((order.px - fa) / fa * 1e4)
@@ -295,7 +327,7 @@ class ShadowAccount:
             exit_side = "SELL" if self.pos.side == "LONG" else "BUY"
             self.pos.exit_order = SimOrder(
                 base, exit_side, self._compute_exit_target(self.pos, pm, "STAGE1"),
-                mono_ms, "STAGE1", pm.latest_exch_T(),
+                mono_ms, "STAGE1", max(pm.latest_exch_T(), fill_exch_T),
             )
             self.pos.last_exit_quote_mono = mono_ms
         else:
@@ -305,6 +337,9 @@ class ShadowAccount:
     def on_trade(self, base: str, trade_px: float, is_buyer_maker: bool, trade_T: float,
                  mono_ms: float, btc_ret_2s: float) -> None:
         pm = self.markets[base]
+        if trade_T > pm.t_T:
+            pm.t_T = trade_T
+        self._advance_orders_for_base(base, mono_ms)
         if self.pos is not None and self.pos.base == base and self.pos.exit_order is not None:
             eo = self.pos.exit_order
             if self._trade_fills_order(eo, trade_px, is_buyer_maker, trade_T, mono_ms):
@@ -315,9 +350,16 @@ class ShadowAccount:
             order = self.premines.get(key)
             if order is not None and self._trade_fills_order(order, trade_px, is_buyer_maker, trade_T, mono_ms):
                 del self.premines[key]
-                self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s)
+                self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s, fill_exch_T=trade_T)
 
     def _close_position(self, pos: Position, exit_px: float, exit_stage: str, fee_bp: float, mono_ms: float) -> None:
+        pm = self.markets[pos.base]
+        c_age_ms = round(mono_ms - pm.c_mono, 1) if pm.c_mono > 0.0 else -1.0
+        u_age_ms = round(mono_ms - pm.u_mono, 1) if pm.u_mono > 0.0 else -1.0
+        stale_quote = (c_age_ms > 5000.0 or u_age_ms > 5000.0 or c_age_ms < 0.0 or u_age_ms < 0.0)
+        if stale_quote:
+            self.stale_exits += 1
+
         s = 1.0 if pos.side == "LONG" else -1.0
         gross_bp = s * (exit_px - pos.entry_px) / pos.entry_px * 1e4
         net_bp = gross_bp - fee_bp
@@ -365,6 +407,7 @@ class ShadowAccount:
             "c_spread_at_fill_bp": pos.c_spread_at_fill_bp,
             "usdt_2s_ret_bp": pos.usdt_2s_at_fill, "btc_2s_ret_bp": pos.btc_2s_at_fill,
             "exit_stage": exit_stage, "concurrent_second_fill": pos.concurrent_second_fill,
+            "c_quote_age_ms": c_age_ms, "u_quote_age_ms": u_age_ms, "stale_quote_at_exit": stale_quote,
             "fill_to_mid_3s_bp": pos.fill_to_mid_3s_bp,
             "mid0_to_mid_3s_bp": pos.mid0_to_mid_3s_bp,
             "gross_pnl_bp": round(gross_bp, 3), "net_pnl_bp": round(net_bp, 3),
@@ -403,18 +446,14 @@ class ShadowAccount:
     def on_tick(self, base: str, is_usdc: bool, mono_ms: float, warmup_ms: float,
                 btc_ret_2s: float, btc_ban_buy: float, btc_ban_sell: float) -> None:
         pm = self.markets[base]
+        self._advance_orders_for_base(base, mono_ms)
         if is_usdc:
             for side in ("BUY", "SELL"):
                 key = (base, side)
                 order = self.premines.get(key)
-                if order is None:
-                    continue
-                st = self._activate_and_check_fill(order, pm, mono_ms)
-                if st in ("CANCELED", "REJECTED"):
+                if order is not None and self._book_fills_order(order, pm, mono_ms):
                     del self.premines[key]
-                elif st == "FILLED":
-                    del self.premines[key]
-                    self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s)
+                    self._handle_entry_fill(base, side, order, pm, mono_ms, btc_ret_2s, fill_exch_T=pm.c_T)
 
         if self.pos is not None:
             if self.pos.base == base:
@@ -452,8 +491,6 @@ class ShadowAccount:
                 self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE", pm.latest_exch_T())
                 continue
             if order.cancel_at > 0.0:
-                if mono_ms >= order.cancel_at:
-                    self.premines[key] = SimOrder(base, side, target, mono_ms, "PREMINE", pm.latest_exch_T())
                 continue
 
             cushion = ((fb - order.px) / fb * 1e4) if side == "BUY" else ((order.px - fa) / fa * 1e4)
@@ -473,13 +510,12 @@ class ShadowAccount:
             pos.fill_to_mid_3s_bp = round(s * (cmid - pos.entry_px) / pos.entry_px * 1e4, 3)
             pos.mid0_to_mid_3s_bp = round(s * (cmid - pos.entry_mid0) / pos.entry_mid0 * 1e4, 3)
 
-        if is_usdc and pos.exit_order is not None:
-            st = self._activate_and_check_fill(pos.exit_order, pm, mono_ms)
-            if st == "FILLED":
+        if pos.exit_order is not None:
+            if self._advance_single_order(pos.exit_order, pm, mono_ms) in ("CANCELED", "REJECTED"):
+                pos.exit_order = None
+            elif is_usdc and self._book_fills_order(pos.exit_order, pm, mono_ms):
                 self._close_position(pos, pos.exit_order.px, f"{pos.exit_order.stage}_GTX", 0.0, mono_ms)
                 return
-            if st in ("CANCELED", "REJECTED"):
-                pos.exit_order = None
 
         _, _, fair_mid = pm.fair()
         unrl_bp = s * (fair_mid - pos.entry_px) / pos.entry_px * 1e4
@@ -509,9 +545,6 @@ class ShadowAccount:
             pos.last_exit_quote_mono = mono_ms
             return
         if pos.exit_order.cancel_at > 0.0:
-            if mono_ms >= pos.exit_order.cancel_at:
-                pos.exit_order = SimOrder(pos.base, exit_side, target, mono_ms, pos.stage, pm.latest_exch_T())
-                pos.last_exit_quote_mono = mono_ms
             return
 
         min_iv = STAGE3A_REPRICE_MS if pos.stage == "STAGE3A" else MIN_REQUOTE_MS
@@ -520,20 +553,9 @@ class ShadowAccount:
 
     def on_timer(self, mono_ms: float) -> None:
         self.flush_markouts(mono_ms)
-        for key, o in list(self.premines.items()):
-            if o.cancel_at > 0.0 and mono_ms >= o.cancel_at:
-                del self.premines[key]
-            elif not o.activated and mono_ms >= o.active_at:
-                st = self._activate_and_check_fill(o, self.markets[o.base], mono_ms)
-                if st in ("CANCELED", "REJECTED"):
-                    del self.premines[key]
+        self.advance_time(mono_ms)
         if self.pos is not None:
-            pm = self.markets[self.pos.base]
-            if self.pos.exit_order is not None and not self.pos.exit_order.activated and mono_ms >= self.pos.exit_order.active_at:
-                st = self._activate_and_check_fill(self.pos.exit_order, pm, mono_ms)
-                if st in ("CANCELED", "REJECTED"):
-                    self.pos.exit_order = None
-            self._manage_position(self.pos, pm, False, mono_ms)
+            self._manage_position(self.pos, self.markets[self.pos.base], False, mono_ms)
 
     def summary_dict(self, elapsed_h: float) -> dict:
         n = self.cycles_total
@@ -569,6 +591,7 @@ class ShadowAccount:
                 "gtx_rejects": self.gtx_rejects, "tox_cancels": self.tox_cancels,
                 "safety_cancels": self.safety_cancels, "requotes": self.requotes,
                 "concurrent_collisions": self.concurrent_collisions,
+                "stale_exits": self.stale_exits,
                 "would_halt_daily_loss": self.would_halt_daily_loss,
                 "would_halt_3_hard_stops": self.would_halt_3_hard_stops,
             },

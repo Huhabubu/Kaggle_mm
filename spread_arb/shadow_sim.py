@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Gate 0 v2 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
+"""Gate 0 v2.1 Closed-Loop Shadow Simulator runner (0 API keys, 0 real orders).
 
 Subscribes to 19 Binance Futures /public/stream feeds over 2 dual-track WS connections
-(13 bookTicker + 6 *usdc@trade, deduplicated per symbol by u / tradeId t in strict
-exchange FIFO order) and records compressed raw_stream.jsonl.gz for offline replay.
+(13 bookTicker + 6 *usdc@trade, deduplicated per symbol by u / tradeId t) and records
+compressed raw_stream.jsonl.gz for deterministic offline replay.
 """
 from __future__ import annotations
 
@@ -88,6 +88,10 @@ class Gate0Runner:
         self.last_trade_id: dict[str, int] = {}
         self.seen_streams: set[str] = set()
         self.seen_trade_streams: set[str] = set()
+        self.win_seen_streams: set[str] = set()
+        self.win_seen_trade_streams: set[str] = set()
+        self.win_track_wins = [0, 0]
+        self.last_win_streams: int | None = None
         self.track_wins = [0, 0]
         self.dedup_dropped = 0
         self.reconnects = [0, 0]
@@ -150,7 +154,8 @@ class Gate0Runner:
             "updated_utc": utc_iso(),
             "start_utc": self.start_utc,
             "elapsed_hours": round(elapsed_h, 3),
-            "active_streams": len(self.seen_streams),
+            "active_streams": self.last_win_streams if self.last_win_streams is not None else len(self.seen_streams),
+            "ever_seen_streams": len(self.seen_streams),
             "expected_streams": len(TARGET_BASES) * 2 + 1,
             "active_trade_streams": len(self.seen_trade_streams),
             "total_unique_msgs": self.total_msgs,
@@ -182,7 +187,6 @@ class Gate0Runner:
         mono_ms = time.monotonic() * 1000.0
         exch_T = float(d.get("T") or d.get("E") or 0.0)
 
-        # 1. Exact per-fill *usdc@trade frames on the SAME socket
         if d.get("e") == "trade":
             tid = int(d.get("t", 0))
             if tid <= self.last_trade_id.get(sym, 0):
@@ -190,7 +194,9 @@ class Gate0Runner:
                 return
             self.last_trade_id[sym] = tid
             self.seen_trade_streams.add(sym)
+            self.win_seen_trade_streams.add(sym)
             self.track_wins[track_id] += 1
+            self.win_track_wins[track_id] += 1
             self.usdc_trades += 1
             self.win_msgs += 1
             if exch_T > 0.0:
@@ -203,13 +209,15 @@ class Gate0Runner:
             meta = self.sym_map.get(sym)
             if meta and meta[1]:
                 base = meta[0]
+                pm = self.markets[base]
+                if exch_T > pm.t_T:
+                    pm.t_T = exch_T
                 px = float(d["p"])
                 for acc in self.accounts:
                     acc.on_trade(base, px, is_bm, exch_T, mono_ms, self.btc_ret_2s)
             self.win_procs.append((time.perf_counter_ns() - t_enter) * 1e-3)
             return
 
-        # 2. @bookTicker frames
         if "b" not in d:
             return
         u = int(d.get("u", 0))
@@ -218,7 +226,9 @@ class Gate0Runner:
             return
         self.last_u[sym] = u
         self.seen_streams.add(sym)
+        self.win_seen_streams.add(sym)
         self.track_wins[track_id] += 1
+        self.win_track_wins[track_id] += 1
         self.total_msgs += 1
         self.win_msgs += 1
         if exch_T > 0.0:
@@ -246,6 +256,9 @@ class Gate0Runner:
         if not meta:
             return
         base, is_usdc = meta
+        for acc in self.accounts:
+            acc.advance_time(mono_ms, base)
+
         pm = self.markets[base]
         if is_usdc:
             pm.c_bid, pm.c_bqty, pm.c_ask, pm.c_aqty, pm.c_mono, pm.c_T = bid, bqty, ask, aqty, mono_ms, exch_T
@@ -330,11 +343,20 @@ class Gate0Runner:
                 self.win_procs.clear()
                 mps = round(self.win_msgs / max(1.0, dt), 1)
                 self.win_msgs = 0
+                w_streams = len(self.win_seen_streams)
+                w_trades = len(self.win_seen_trade_streams)
+                self.last_win_streams = w_streams
+                self.win_seen_streams.clear()
+                self.win_seen_trade_streams.clear()
+                wt0, wt1 = self.win_track_wins
+                self.win_track_wins = [0, 0]
                 row = {
                     "ts_utc": utc_iso(), "mps": mps,
-                    "active_streams": len(self.seen_streams),
-                    "active_trade_streams": len(self.seen_trade_streams),
+                    "active_streams": w_streams,
+                    "ever_seen_streams": len(self.seen_streams),
+                    "active_trade_streams": w_trades,
                     "dedup_dropped": self.dedup_dropped,
+                    "win_track0_wins": wt0, "win_track1_wins": wt1,
                     "track0_wins": self.track_wins[0], "track1_wins": self.track_wins[1],
                     "usdc_trades": self.usdc_trades,
                     "lag_ms_p50": pct(lags, 0.5), "lag_ms_p95": pct(lags, 0.95), "lag_ms_p99": pct(lags, 0.99),
@@ -363,7 +385,7 @@ class Gate0Runner:
             for s in (f"{b.lower()}usdc@bookTicker", f"{b.lower()}usdt@bookTicker", f"{b.lower()}usdc@trade")
         ]
         url = "wss://fstream.binance.com/public/stream?streams=" + "/".join(streams)
-        print(f"[info] {utc_iso()} starting Gate0 v2 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 5 accounts, raw tape enabled)", flush=True)
+        print(f"[info] {utc_iso()} starting Gate0 v2.1 Shadow Sim ({len(streams)} streams x 2 dual-tracks, 5 accounts, raw tape enabled)", flush=True)
         tasks = [
             asyncio.create_task(self.ws_track(0, url)),
             asyncio.create_task(self.ws_track(1, url)),
@@ -382,7 +404,7 @@ class Gate0Runner:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gate 0 v2 Closed-Loop Shadow Simulator")
+    ap = argparse.ArgumentParser(description="Gate 0 v2.1 Closed-Loop Shadow Simulator")
     ap.add_argument("--out-dir", default="/opt/spread_probe/data/shadow_gate0_20261130")
     ap.add_argument("--warmup-seconds", type=float, default=60.0)
     ap.add_argument("--duration-hours", type=float, default=0.0, help="0 = run indefinitely")
