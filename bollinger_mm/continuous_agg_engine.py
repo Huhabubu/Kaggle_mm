@@ -11,6 +11,8 @@ Fill model (strictly conservative):
 """
 import math
 import numpy as np
+import numba
+numba.config.OPT = 1
 from numba import njit
 
 from bb_signals import (

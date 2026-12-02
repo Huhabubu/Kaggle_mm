@@ -24,6 +24,7 @@ permissions:
   contents: read
 
 env:
+  NUMBA_OPT: "1"
   START_DAY: ${{ github.event.inputs.start_day || '2026-11-01' }}
   END_DAY: ${{ github.event.inputs.end_day || '2026-11-30' }}
 

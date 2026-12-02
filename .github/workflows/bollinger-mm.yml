@@ -6,6 +6,8 @@ on:
     paths:
       - "bollinger_mm/**"
       - "!bollinger_mm/results/**"
+      - "!bollinger_mm/continuous_agg_*"
+      - "!bollinger_mm/test_continuous_agg.py"
       - ".github/workflows/bollinger-mm.yml"
   workflow_dispatch:
     inputs:
