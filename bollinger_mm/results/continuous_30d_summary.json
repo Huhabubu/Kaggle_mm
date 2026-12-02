@@ -1,6 +1,4 @@
 {
-  "run_id": 46843151838,
-  "commit": "d3d80359",
   "count": 5,
   "calibration": {
     "task": "calib_v1",
@@ -80,32 +78,32 @@
       "cxl_fill": 35.3
     },
     "bb_b_passive_unload": {
-      "trade_pnl": -17.851,
-      "funding_pnl": -0.0807,
-      "net_pnl": -17.931,
-      "bp": -1.873,
+      "trade_pnl": -26.658,
+      "funding_pnl": -0.012,
+      "net_pnl": -26.671,
+      "bp": -2.143,
       "coin_win": "0/5",
-      "trip_win": "2292/2619 (88%)",
-      "fills": 12602,
-      "max_coin_dd": 8.34,
-      "max_port_dd": 24.51,
+      "trip_win": "2800/3394 (82%)",
+      "fills": 16284,
+      "max_coin_dd": 8.942,
+      "max_port_dd": 30.104,
       "max_stuck_h": 0,
       "total_stuck_h": 0,
-      "cxl_fill": 13.5
+      "cxl_fill": 10.5
     },
     "bb_b_soft_unload": {
-      "trade_pnl": -39.864,
-      "funding_pnl": -0.9269,
-      "net_pnl": -40.791,
-      "bp": -26.779,
+      "trade_pnl": -27.625,
+      "funding_pnl": -0.0635,
+      "net_pnl": -27.688,
+      "bp": -2.331,
       "coin_win": "1/5",
-      "trip_win": "375/375 (100%)",
-      "fills": 1605,
-      "max_coin_dd": 22.5,
-      "max_port_dd": 65.559,
-      "max_stuck_h": 600,
-      "total_stuck_h": 2838,
-      "cxl_fill": 22.9
+      "trip_win": "2831/3213 (88%)",
+      "fills": 15637,
+      "max_coin_dd": 10.335,
+      "max_port_dd": 32.193,
+      "max_stuck_h": 0,
+      "total_stuck_h": 0,
+      "cxl_fill": 11.3
     },
     "r2_ou_glft": {
       "trade_pnl": -28.817,
@@ -126,7 +124,6 @@
     "ENAUSDC": {
       "ret_pct": -44.87,
       "amp_pct": 53.59,
-      "funding_points": 180,
       "arms": {
         "bb_b_raw": {
           "net": -13.066,
@@ -134,26 +131,23 @@
           "fills": 399,
           "win_days": 11,
           "max_stuck_h": 600,
-          "total_stuck_h": 662,
           "end_pos_u": 5.0
         },
         "bb_b_passive_unload": {
-          "net": -1.684,
-          "dd": 4.381,
-          "fills": 4076,
-          "win_days": 15,
+          "net": -3.936,
+          "dd": 5.82,
+          "fills": 4957,
+          "win_days": 14,
           "max_stuck_h": 0,
-          "total_stuck_h": 0,
-          "end_pos_u": -2.0
+          "end_pos_u": -1.0
         },
         "bb_b_soft_unload": {
-          "net": -15.666,
-          "dd": 22.5,
-          "fills": 301,
-          "win_days": 11,
-          "max_stuck_h": 600,
-          "total_stuck_h": 600,
-          "end_pos_u": 5.0
+          "net": 2.694,
+          "dd": 3.842,
+          "fills": 5090,
+          "win_days": 18,
+          "max_stuck_h": 0,
+          "end_pos_u": -2.0
         },
         "r2_ou_glft": {
           "net": -2.406,
@@ -161,7 +155,6 @@
           "fills": 7552,
           "win_days": 16,
           "max_stuck_h": 1,
-          "total_stuck_h": 13,
           "end_pos_u": 0.0
         }
       }
@@ -169,7 +162,6 @@
     "ETHFIUSDC": {
       "ret_pct": -31.0,
       "amp_pct": 40.02,
-      "funding_points": 180,
       "arms": {
         "bb_b_raw": {
           "net": -1.272,
@@ -177,26 +169,23 @@
           "fills": 675,
           "win_days": 15,
           "max_stuck_h": 396,
-          "total_stuck_h": 474,
           "end_pos_u": 5.0
         },
         "bb_b_passive_unload": {
-          "net": -2.321,
-          "dd": 8.34,
-          "fills": 2432,
-          "win_days": 18,
+          "net": -4.977,
+          "dd": 8.432,
+          "fills": 3299,
+          "win_days": 15,
           "max_stuck_h": 0,
-          "total_stuck_h": 0,
-          "end_pos_u": -2.0
+          "end_pos_u": -1.0
         },
         "bb_b_soft_unload": {
-          "net": -7.367,
-          "dd": 13.87,
-          "fills": 405,
-          "win_days": 14,
-          "max_stuck_h": 396,
-          "total_stuck_h": 488,
-          "end_pos_u": 5.0
+          "net": -7.924,
+          "dd": 10.335,
+          "fills": 2893,
+          "win_days": 16,
+          "max_stuck_h": 0,
+          "end_pos_u": -3.0
         },
         "r2_ou_glft": {
           "net": -5.866,
@@ -204,7 +193,6 @@
           "fills": 5127,
           "win_days": 13,
           "max_stuck_h": 1,
-          "total_stuck_h": 7,
           "end_pos_u": -1.0
         }
       }
@@ -212,7 +200,6 @@
     "HBARUSDC": {
       "ret_pct": -27.71,
       "amp_pct": 36.47,
-      "funding_points": 180,
       "arms": {
         "bb_b_raw": {
           "net": -11.754,
@@ -220,26 +207,23 @@
           "fills": 143,
           "win_days": 9,
           "max_stuck_h": 608,
-          "total_stuck_h": 641,
           "end_pos_u": 5.0
         },
         "bb_b_passive_unload": {
-          "net": -4.181,
-          "dd": 5.305,
-          "fills": 1918,
-          "win_days": 14,
+          "net": -5.818,
+          "dd": 7.171,
+          "fills": 2711,
+          "win_days": 13,
           "max_stuck_h": 0,
-          "total_stuck_h": 0,
-          "end_pos_u": -2.0
+          "end_pos_u": -1.0
         },
         "bb_b_soft_unload": {
-          "net": -11.901,
-          "dd": 15.364,
-          "fills": 163,
-          "win_days": 9,
-          "max_stuck_h": 586,
-          "total_stuck_h": 619,
-          "end_pos_u": 5.0
+          "net": -6.949,
+          "dd": 8.193,
+          "fills": 2478,
+          "win_days": 12,
+          "max_stuck_h": 0,
+          "end_pos_u": -2.0
         },
         "r2_ou_glft": {
           "net": -6.913,
@@ -247,7 +231,6 @@
           "fills": 4548,
           "win_days": 12,
           "max_stuck_h": 1,
-          "total_stuck_h": 9,
           "end_pos_u": 0.0
         }
       }
@@ -255,7 +238,6 @@
     "NEARUSDC": {
       "ret_pct": -29.15,
       "amp_pct": 43.96,
-      "funding_points": 90,
       "arms": {
         "bb_b_raw": {
           "net": -7.123,
@@ -263,26 +245,23 @@
           "fills": 119,
           "win_days": 13,
           "max_stuck_h": 611,
-          "total_stuck_h": 662,
           "end_pos_u": 5.0
         },
         "bb_b_passive_unload": {
-          "net": -7.385,
-          "dd": 7.854,
-          "fills": 2206,
-          "win_days": 13,
+          "net": -8.102,
+          "dd": 8.942,
+          "fills": 2687,
+          "win_days": 11,
           "max_stuck_h": 0,
-          "total_stuck_h": 0,
-          "end_pos_u": -2.0
+          "end_pos_u": -1.0
         },
         "bb_b_soft_unload": {
-          "net": -7.016,
-          "dd": 14.374,
-          "fills": 141,
-          "win_days": 13,
-          "max_stuck_h": 600,
-          "total_stuck_h": 649,
-          "end_pos_u": 5.0
+          "net": -8.517,
+          "dd": 9.308,
+          "fills": 2628,
+          "win_days": 11,
+          "max_stuck_h": 0,
+          "end_pos_u": -2.0
         },
         "r2_ou_glft": {
           "net": -8.556,
@@ -290,7 +269,6 @@
           "fills": 4482,
           "win_days": 16,
           "max_stuck_h": 1,
-          "total_stuck_h": 10,
           "end_pos_u": 0.0
         }
       }
@@ -298,7 +276,6 @@
     "TIAUSDC": {
       "ret_pct": -30.0,
       "amp_pct": 38.93,
-      "funding_points": 180,
       "arms": {
         "bb_b_raw": {
           "net": 2.55,
@@ -306,26 +283,23 @@
           "fills": 535,
           "win_days": 17,
           "max_stuck_h": 409,
-          "total_stuck_h": 501,
           "end_pos_u": 5.0
         },
         "bb_b_passive_unload": {
-          "net": -2.36,
-          "dd": 6.653,
-          "fills": 1970,
-          "win_days": 18,
+          "net": -3.838,
+          "dd": 6.464,
+          "fills": 2630,
+          "win_days": 14,
           "max_stuck_h": 0,
-          "total_stuck_h": 0,
           "end_pos_u": -2.0
         },
         "bb_b_soft_unload": {
-          "net": 1.159,
-          "dd": 9.971,
-          "fills": 595,
-          "win_days": 16,
-          "max_stuck_h": 405,
-          "total_stuck_h": 482,
-          "end_pos_u": 5.0
+          "net": -6.992,
+          "dd": 8.681,
+          "fills": 2548,
+          "win_days": 19,
+          "max_stuck_h": 0,
+          "end_pos_u": -2.0
         },
         "r2_ou_glft": {
           "net": -5.015,
@@ -333,7 +307,6 @@
           "fills": 4252,
           "win_days": 16,
           "max_stuck_h": 1,
-          "total_stuck_h": 5,
           "end_pos_u": 0.0
         }
       }
