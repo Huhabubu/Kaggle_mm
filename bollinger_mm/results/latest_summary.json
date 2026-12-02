@@ -1,0 +1,1003 @@
+{
+  "run_id": 46804375160,
+  "commit": "65c5ea20",
+  "count": 14,
+  "symbols": [
+    "ENAUSDC",
+    "ETHFIUSDC",
+    "HBARUSDC",
+    "NEARUSDC",
+    "TIAUSDC"
+  ],
+  "days_covered": [
+    "2026-01-01",
+    "2026-02-01",
+    "2026-04-01",
+    "2026-06-01",
+    "2026-08-01",
+    "2026-09-01"
+  ],
+  "arms": {
+    "ref_a1_strict": {
+      "trade_pnl": -12.928,
+      "funding_pnl": -0.0065,
+      "net_pnl": -12.934,
+      "bp": -1.406,
+      "coin_win": "8/14",
+      "port_win": "3/6",
+      "trip_win": "\u2014",
+      "fills": 9096,
+      "max_coin_dd": 9.948,
+      "max_port_dd": 11.754,
+      "cxl_fill": 11.5,
+      "fee": 0.0,
+      "hard_stops": 0,
+      "adverse_scratch_steps": 0
+    },
+    "bb_b_raw_strict": {
+      "trade_pnl": 9.185,
+      "funding_pnl": 0.0143,
+      "net_pnl": 9.199,
+      "bp": 8.467,
+      "coin_win": "9/14",
+      "port_win": "4/6",
+      "trip_win": "230/230 (100%)",
+      "fills": 1146,
+      "max_coin_dd": 4.22,
+      "max_port_dd": 4.763,
+      "cxl_fill": 10.6,
+      "fee": 0.0,
+      "hard_stops": 0,
+      "adverse_scratch_steps": 0
+    },
+    "r1_bb_skew": {
+      "trade_pnl": -3.733,
+      "funding_pnl": 0.0013,
+      "net_pnl": -3.731,
+      "bp": -1.129,
+      "coin_win": "6/14",
+      "port_win": "2/6",
+      "trip_win": "638/755 (85%)",
+      "fills": 3204,
+      "max_coin_dd": 2.532,
+      "max_port_dd": 3.844,
+      "cxl_fill": 4.1,
+      "fee": 0.7639,
+      "hard_stops": 52,
+      "adverse_scratch_steps": 25032
+    },
+    "r1_bb_skew_strict": {
+      "trade_pnl": -5.871,
+      "funding_pnl": 0.0069,
+      "net_pnl": -5.864,
+      "bp": -1.872,
+      "coin_win": "4/14",
+      "port_win": "0/6",
+      "trip_win": "617/732 (84%)",
+      "fills": 3198,
+      "max_coin_dd": 2.666,
+      "max_port_dd": 3.645,
+      "cxl_fill": 4.2,
+      "fee": 0.7833,
+      "hard_stops": 65,
+      "adverse_scratch_steps": 30282
+    },
+    "r2_ou_glft": {
+      "trade_pnl": 0.85,
+      "funding_pnl": 0.0029,
+      "net_pnl": 0.853,
+      "bp": 0.304,
+      "coin_win": "8/14",
+      "port_win": "4/6",
+      "trip_win": "353/505 (70%)",
+      "fills": 2805,
+      "max_coin_dd": 2.918,
+      "max_port_dd": 4.336,
+      "cxl_fill": 7.9,
+      "fee": 0.0,
+      "hard_stops": 0,
+      "adverse_scratch_steps": 0
+    },
+    "r2_ou_glft_strict": {
+      "trade_pnl": 0.588,
+      "funding_pnl": 0.0008,
+      "net_pnl": 0.589,
+      "bp": 0.222,
+      "coin_win": "7/14",
+      "port_win": "4/6",
+      "trip_win": "332/478 (69%)",
+      "fills": 2770,
+      "max_coin_dd": 2.898,
+      "max_port_dd": 4.268,
+      "cxl_fill": 8.0,
+      "fee": 0.0,
+      "hard_stops": 0,
+      "adverse_scratch_steps": 0
+    },
+    "r2_ou_half_strict": {
+      "trade_pnl": -6.481,
+      "funding_pnl": -0.003,
+      "net_pnl": -6.484,
+      "bp": -1.304,
+      "coin_win": "6/14",
+      "port_win": "2/6",
+      "trip_win": "550/758 (73%)",
+      "fills": 5176,
+      "max_coin_dd": 3.699,
+      "max_port_dd": 4.969,
+      "cxl_fill": 5.2,
+      "fee": 0.0,
+      "hard_stops": 0,
+      "adverse_scratch_steps": 0
+    }
+  },
+  "by_symbol": {
+    "ENAUSDC": {
+      "days": 5,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -13.069,
+          "max_dd": 9.948
+        },
+        "bb_b_raw_strict": {
+          "net": 2.316,
+          "max_dd": 4.22
+        },
+        "r1_bb_skew": {
+          "net": -3.502,
+          "max_dd": 2.532
+        },
+        "r1_bb_skew_strict": {
+          "net": -3.192,
+          "max_dd": 2.666
+        },
+        "r2_ou_glft": {
+          "net": -0.288,
+          "max_dd": 2.051
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.333,
+          "max_dd": 2.023
+        },
+        "r2_ou_half_strict": {
+          "net": -2.21,
+          "max_dd": 1.818
+        }
+      }
+    },
+    "ETHFIUSDC": {
+      "days": 3,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -0.959,
+          "max_dd": 2.473
+        },
+        "bb_b_raw_strict": {
+          "net": 2.8,
+          "max_dd": 2.76
+        },
+        "r1_bb_skew": {
+          "net": -2.619,
+          "max_dd": 2.285
+        },
+        "r1_bb_skew_strict": {
+          "net": -3.196,
+          "max_dd": 2.308
+        },
+        "r2_ou_glft": {
+          "net": -1.181,
+          "max_dd": 2.918
+        },
+        "r2_ou_glft_strict": {
+          "net": -1.531,
+          "max_dd": 2.898
+        },
+        "r2_ou_half_strict": {
+          "net": -4.892,
+          "max_dd": 3.699
+        }
+      }
+    },
+    "HBARUSDC": {
+      "days": 3,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.393,
+          "max_dd": 0.964
+        },
+        "bb_b_raw_strict": {
+          "net": 0.138,
+          "max_dd": 2.269
+        },
+        "r1_bb_skew": {
+          "net": 0.757,
+          "max_dd": 1.087
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.459,
+          "max_dd": 1.042
+        },
+        "r2_ou_glft": {
+          "net": 1.305,
+          "max_dd": 1.091
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.933,
+          "max_dd": 1.091
+        },
+        "r2_ou_half_strict": {
+          "net": -0.636,
+          "max_dd": 1.539
+        }
+      }
+    },
+    "NEARUSDC": {
+      "days": 2,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.128,
+          "max_dd": 0.176
+        },
+        "bb_b_raw_strict": {
+          "net": 3.594,
+          "max_dd": 1.44
+        },
+        "r1_bb_skew": {
+          "net": 1.222,
+          "max_dd": 0.795
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.276,
+          "max_dd": 0.89
+        },
+        "r2_ou_glft": {
+          "net": 0.607,
+          "max_dd": 0.292
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.607,
+          "max_dd": 0.176
+        },
+        "r2_ou_half_strict": {
+          "net": 0.713,
+          "max_dd": 0.324
+        }
+      }
+    },
+    "TIAUSDC": {
+      "days": 1,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.573,
+          "max_dd": 0.288
+        },
+        "bb_b_raw_strict": {
+          "net": 0.351,
+          "max_dd": 1.482
+        },
+        "r1_bb_skew": {
+          "net": 0.41,
+          "max_dd": 0.697
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.341,
+          "max_dd": 0.736
+        },
+        "r2_ou_glft": {
+          "net": 0.409,
+          "max_dd": 0.535
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.246,
+          "max_dd": 0.55
+        },
+        "r2_ou_half_strict": {
+          "net": 0.541,
+          "max_dd": 0.511
+        }
+      }
+    }
+  },
+  "coin_days": [
+    {
+      "symbol": "ENAUSDC",
+      "day": "2026-01-01",
+      "ret_pct": 8.87,
+      "amp_pct": 9.31,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.254,
+          "fills": 20,
+          "dd": 0.1,
+          "end_pos_u": 0.0
+        },
+        "bb_b_raw_strict": {
+          "net": -3.667,
+          "fills": 27,
+          "dd": 4.128,
+          "end_pos_u": -5.0
+        },
+        "r1_bb_skew": {
+          "net": -0.539,
+          "fills": 145,
+          "dd": 0.858,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.532,
+          "fills": 142,
+          "dd": 0.848,
+          "end_pos_u": 3.0
+        },
+        "r2_ou_glft": {
+          "net": -0.176,
+          "fills": 74,
+          "dd": 0.37,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -0.038,
+          "fills": 62,
+          "dd": 0.267,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.064,
+          "fills": 92,
+          "dd": 0.353,
+          "end_pos_u": 0.0
+        }
+      }
+    },
+    {
+      "symbol": "ENAUSDC",
+      "day": "2026-02-01",
+      "ret_pct": -1.45,
+      "amp_pct": 6.58,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -1.11,
+          "fills": 40,
+          "dd": 1.355,
+          "end_pos_u": -1.15
+        },
+        "bb_b_raw_strict": {
+          "net": 3.387,
+          "fills": 155,
+          "dd": 0.918,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew": {
+          "net": 0.926,
+          "fills": 235,
+          "dd": 0.925,
+          "end_pos_u": -1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.428,
+          "fills": 204,
+          "dd": 0.943,
+          "end_pos_u": -1.0
+        },
+        "r2_ou_glft": {
+          "net": 0.764,
+          "fills": 203,
+          "dd": 1.141,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.8,
+          "fills": 184,
+          "dd": 1.051,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.951,
+          "fills": 257,
+          "dd": 1.818,
+          "end_pos_u": 2.0
+        }
+      }
+    },
+    {
+      "symbol": "ENAUSDC",
+      "day": "2026-04-01",
+      "ret_pct": -0.72,
+      "amp_pct": 5.06,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.534,
+          "fills": 39,
+          "dd": 0.509,
+          "end_pos_u": 2.89
+        },
+        "bb_b_raw_strict": {
+          "net": 1.713,
+          "fills": 84,
+          "dd": 1.353,
+          "end_pos_u": 0.0
+        },
+        "r1_bb_skew": {
+          "net": -0.088,
+          "fills": 136,
+          "dd": 0.949,
+          "end_pos_u": 0.0
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.187,
+          "fills": 128,
+          "dd": 0.998,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft": {
+          "net": 0.091,
+          "fills": 105,
+          "dd": 0.643,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.468,
+          "fills": 98,
+          "dd": 0.504,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_half_strict": {
+          "net": 0.483,
+          "fills": 114,
+          "dd": 0.629,
+          "end_pos_u": 1.0
+        }
+      }
+    },
+    {
+      "symbol": "ENAUSDC",
+      "day": "2026-06-01",
+      "ret_pct": 0.73,
+      "amp_pct": 6.13,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -3.513,
+          "fills": 2063,
+          "dd": 4.369,
+          "end_pos_u": 1.11
+        },
+        "bb_b_raw_strict": {
+          "net": 1.862,
+          "fills": 150,
+          "dd": 1.266,
+          "end_pos_u": -3.0
+        },
+        "r1_bb_skew": {
+          "net": -2.347,
+          "fills": 283,
+          "dd": 2.532,
+          "end_pos_u": -3.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -2.48,
+          "fills": 298,
+          "dd": 2.666,
+          "end_pos_u": -3.0
+        },
+        "r2_ou_glft": {
+          "net": 0.495,
+          "fills": 313,
+          "dd": 1.021,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.455,
+          "fills": 319,
+          "dd": 1.021,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.766,
+          "fills": 670,
+          "dd": 1.734,
+          "end_pos_u": 0.0
+        }
+      }
+    },
+    {
+      "symbol": "ENAUSDC",
+      "day": "2026-09-01",
+      "ret_pct": 6.59,
+      "amp_pct": 12.28,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -9.233,
+          "fills": 4711,
+          "dd": 9.948,
+          "end_pos_u": 1.4
+        },
+        "bb_b_raw_strict": {
+          "net": -0.979,
+          "fills": 74,
+          "dd": 4.22,
+          "end_pos_u": -4.0
+        },
+        "r1_bb_skew": {
+          "net": -1.455,
+          "fills": 311,
+          "dd": 1.925,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.794,
+          "fills": 370,
+          "dd": 1.554,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft": {
+          "net": -1.463,
+          "fills": 304,
+          "dd": 2.051,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -1.351,
+          "fills": 309,
+          "dd": 2.023,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.912,
+          "fills": 702,
+          "dd": 1.756,
+          "end_pos_u": 1.0
+        }
+      }
+    },
+    {
+      "symbol": "ETHFIUSDC",
+      "day": "2026-02-01",
+      "ret_pct": -2.32,
+      "amp_pct": 8.0,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.795,
+          "fills": 367,
+          "dd": 0.843,
+          "end_pos_u": 2.39
+        },
+        "bb_b_raw_strict": {
+          "net": 1.655,
+          "fills": 114,
+          "dd": 1.81,
+          "end_pos_u": 2.48
+        },
+        "r1_bb_skew": {
+          "net": -0.873,
+          "fills": 325,
+          "dd": 1.835,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -1.362,
+          "fills": 335,
+          "dd": 2.294,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft": {
+          "net": 0.013,
+          "fills": 335,
+          "dd": 1.364,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -0.011,
+          "fills": 344,
+          "dd": 1.474,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_half_strict": {
+          "net": -2.512,
+          "fills": 683,
+          "dd": 3.094,
+          "end_pos_u": 2.0
+        }
+      }
+    },
+    {
+      "symbol": "ETHFIUSDC",
+      "day": "2026-08-01",
+      "ret_pct": -4.06,
+      "amp_pct": 7.33,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.53,
+          "fills": 116,
+          "dd": 0.464,
+          "end_pos_u": -1.09
+        },
+        "bb_b_raw_strict": {
+          "net": -1.741,
+          "fills": 13,
+          "dd": 2.76,
+          "end_pos_u": 5.0
+        },
+        "r1_bb_skew": {
+          "net": -0.689,
+          "fills": 151,
+          "dd": 1.315,
+          "end_pos_u": -3.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.7,
+          "fills": 192,
+          "dd": 1.421,
+          "end_pos_u": -1.0
+        },
+        "r2_ou_glft": {
+          "net": -0.065,
+          "fills": 212,
+          "dd": 0.916,
+          "end_pos_u": -2.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -0.217,
+          "fills": 212,
+          "dd": 0.948,
+          "end_pos_u": -2.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.085,
+          "fills": 301,
+          "dd": 1.06,
+          "end_pos_u": -1.0
+        }
+      }
+    },
+    {
+      "symbol": "ETHFIUSDC",
+      "day": "2026-09-01",
+      "ret_pct": -0.56,
+      "amp_pct": 5.97,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -2.284,
+          "fills": 293,
+          "dd": 2.473,
+          "end_pos_u": 0.74
+        },
+        "bb_b_raw_strict": {
+          "net": 2.886,
+          "fills": 143,
+          "dd": 1.142,
+          "end_pos_u": 3.5
+        },
+        "r1_bb_skew": {
+          "net": -1.056,
+          "fills": 259,
+          "dd": 2.285,
+          "end_pos_u": -2.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -1.134,
+          "fills": 255,
+          "dd": 2.308,
+          "end_pos_u": -2.0
+        },
+        "r2_ou_glft": {
+          "net": -1.128,
+          "fills": 277,
+          "dd": 2.918,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -1.302,
+          "fills": 271,
+          "dd": 2.898,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_half_strict": {
+          "net": -2.295,
+          "fills": 590,
+          "dd": 3.699,
+          "end_pos_u": 2.0
+        }
+      }
+    },
+    {
+      "symbol": "HBARUSDC",
+      "day": "2026-02-01",
+      "ret_pct": -4.68,
+      "amp_pct": 7.09,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.058,
+          "fills": 733,
+          "dd": 0.75,
+          "end_pos_u": 0.05
+        },
+        "bb_b_raw_strict": {
+          "net": -0.836,
+          "fills": 61,
+          "dd": 2.269,
+          "end_pos_u": 4.47
+        },
+        "r1_bb_skew": {
+          "net": 1.03,
+          "fills": 354,
+          "dd": 0.687,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.872,
+          "fills": 342,
+          "dd": 0.777,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft": {
+          "net": 1.165,
+          "fills": 341,
+          "dd": 1.091,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.923,
+          "fills": 338,
+          "dd": 1.091,
+          "end_pos_u": 1.0
+        },
+        "r2_ou_half_strict": {
+          "net": -0.801,
+          "fills": 614,
+          "dd": 1.539,
+          "end_pos_u": 3.0
+        }
+      }
+    },
+    {
+      "symbol": "HBARUSDC",
+      "day": "2026-04-01",
+      "ret_pct": 0.99,
+      "amp_pct": 4.36,
+      "arms": {
+        "ref_a1_strict": {
+          "net": -0.08,
+          "fills": 331,
+          "dd": 0.964,
+          "end_pos_u": 0.36
+        },
+        "bb_b_raw_strict": {
+          "net": -0.009,
+          "fills": 14,
+          "dd": 1.648,
+          "end_pos_u": -5.23
+        },
+        "r1_bb_skew": {
+          "net": 0.061,
+          "fills": 282,
+          "dd": 0.585,
+          "end_pos_u": 0.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.101,
+          "fills": 252,
+          "dd": 0.814,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft": {
+          "net": -0.054,
+          "fills": 240,
+          "dd": 0.797,
+          "end_pos_u": 2.0
+        },
+        "r2_ou_glft_strict": {
+          "net": -0.103,
+          "fills": 238,
+          "dd": 0.825,
+          "end_pos_u": 1.48
+        },
+        "r2_ou_half_strict": {
+          "net": 0.005,
+          "fills": 461,
+          "dd": 0.757,
+          "end_pos_u": 1.48
+        }
+      }
+    },
+    {
+      "symbol": "HBARUSDC",
+      "day": "2026-09-01",
+      "ret_pct": 0.6,
+      "amp_pct": 2.95,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.416,
+          "fills": 152,
+          "dd": 0.48,
+          "end_pos_u": 0.4
+        },
+        "bb_b_raw_strict": {
+          "net": 0.983,
+          "fills": 103,
+          "dd": 0.636,
+          "end_pos_u": -1.0
+        },
+        "r1_bb_skew": {
+          "net": -0.334,
+          "fills": 203,
+          "dd": 1.087,
+          "end_pos_u": -3.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.312,
+          "fills": 206,
+          "dd": 1.042,
+          "end_pos_u": -3.0
+        },
+        "r2_ou_glft": {
+          "net": 0.194,
+          "fills": 197,
+          "dd": 0.667,
+          "end_pos_u": -1.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.113,
+          "fills": 195,
+          "dd": 0.697,
+          "end_pos_u": -1.0
+        },
+        "r2_ou_half_strict": {
+          "net": 0.16,
+          "fills": 362,
+          "dd": 0.568,
+          "end_pos_u": -0.52
+        }
+      }
+    },
+    {
+      "symbol": "NEARUSDC",
+      "day": "2026-02-01",
+      "ret_pct": -2.74,
+      "amp_pct": 6.23,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.128,
+          "fills": 4,
+          "dd": 0.176,
+          "end_pos_u": 0.0
+        },
+        "bb_b_raw_strict": {
+          "net": 3.233,
+          "fills": 151,
+          "dd": 0.696,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew": {
+          "net": 0.866,
+          "fills": 196,
+          "dd": 0.795,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.057,
+          "fills": 165,
+          "dd": 0.838,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft": {
+          "net": 0.607,
+          "fills": 24,
+          "dd": 0.292,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.607,
+          "fills": 18,
+          "dd": 0.176,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": 0.705,
+          "fills": 43,
+          "dd": 0.324,
+          "end_pos_u": 0.0
+        }
+      }
+    },
+    {
+      "symbol": "NEARUSDC",
+      "day": "2026-04-01",
+      "ret_pct": 0.34,
+      "amp_pct": 4.38,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.0,
+          "fills": 0,
+          "dd": 0.0,
+          "end_pos_u": 0.0
+        },
+        "bb_b_raw_strict": {
+          "net": 0.361,
+          "fills": 25,
+          "dd": 1.44,
+          "end_pos_u": -1.0
+        },
+        "r1_bb_skew": {
+          "net": 0.356,
+          "fills": 125,
+          "dd": 0.484,
+          "end_pos_u": -1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": -0.219,
+          "fills": 109,
+          "dd": 0.89,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft": {
+          "net": 0.0,
+          "fills": 0,
+          "dd": 0.0,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.0,
+          "fills": 0,
+          "dd": 0.0,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": 0.008,
+          "fills": 2,
+          "dd": 0.008,
+          "end_pos_u": 0.0
+        }
+      }
+    },
+    {
+      "symbol": "TIAUSDC",
+      "day": "2026-08-01",
+      "ret_pct": -0.06,
+      "amp_pct": 5.09,
+      "arms": {
+        "ref_a1_strict": {
+          "net": 0.573,
+          "fills": 227,
+          "dd": 0.288,
+          "end_pos_u": 0.19
+        },
+        "bb_b_raw_strict": {
+          "net": 0.351,
+          "fills": 32,
+          "dd": 1.482,
+          "end_pos_u": 2.0
+        },
+        "r1_bb_skew": {
+          "net": 0.41,
+          "fills": 199,
+          "dd": 0.697,
+          "end_pos_u": 1.0
+        },
+        "r1_bb_skew_strict": {
+          "net": 0.341,
+          "fills": 200,
+          "dd": 0.736,
+          "end_pos_u": 2.0
+        },
+        "r2_ou_glft": {
+          "net": 0.409,
+          "fills": 180,
+          "dd": 0.535,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_glft_strict": {
+          "net": 0.246,
+          "fills": 182,
+          "dd": 0.55,
+          "end_pos_u": 0.0
+        },
+        "r2_ou_half_strict": {
+          "net": 0.541,
+          "fills": 285,
+          "dd": 0.511,
+          "end_pos_u": 0.0
+        }
+      }
+    }
+  ]
+}

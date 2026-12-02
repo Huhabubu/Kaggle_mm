@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "bollinger_mm/**"
+      - "!bollinger_mm/results/**"
       - ".github/workflows/bollinger-mm.yml"
   workflow_dispatch:
     inputs:
@@ -108,10 +109,12 @@ jobs:
     if: always() && needs.test.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          ref: main
       - uses: actions/checkout@v4
         with:
           repository: Huhabubu/mm
@@ -132,12 +135,26 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
         run: |
           set -euo pipefail
-          python bollinger_mm/bollinger_task.py --aggregate all --out summary.json | tee summary.md
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p bollinger_mm/results
+          python bollinger_mm/bollinger_task.py --aggregate all --out bollinger_mm/results/latest_summary.json | tee bollinger_mm/results/latest_summary.md
+          cat bollinger_mm/results/latest_summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: bollinger-v2-summary
           path: |
-            summary.json
-            summary.md
+            bollinger_mm/results/latest_summary.json
+            bollinger_mm/results/latest_summary.md
           retention-days: 30
+      - name: Commit compact summary to bollinger_mm/results/ [skip ci]
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bollinger_mm/results/latest_summary.md bollinger_mm/results/latest_summary.json
+          if git diff --cached --quiet; then
+            echo "No summary changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(bollinger_mm): archive aggregate summary for run ${{ github.run_id }} [skip ci]"
+          git pull --rebase origin main
+          git push origin main
