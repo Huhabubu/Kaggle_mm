@@ -113,7 +113,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python -m pip install -q numpy pandas
+      - run: python -m pip install -q numba numpy pandas
       - uses: actions/download-artifact@v4
         with:
           pattern: cont-*
