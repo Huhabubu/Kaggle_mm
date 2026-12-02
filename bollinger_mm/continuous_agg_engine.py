@@ -1,18 +1,17 @@
 """Strictly causal continuous multi-day aggTrades replay engine (strict trade-through + 1ms latency).
 
-Designed for:
-  1. Same-day calibration against archived 20-level L2 strict_partial results.
-  2. Continuous 30-day (720h) uninterrupted multi-coin stress tests with ZERO overnight inventory reset.
-
-Fill model (strictly conservative):
-  - Buy limit at ord_b fills ONLY when a USDC aggTrade prints strictly BELOW ord_b (tr_tick < ord_b).
-  - Sell limit at ord_a fills ONLY when a USDC aggTrade prints strictly ABOVE ord_a (tr_tick > ord_a).
-  - 1ms submit & cancel latency: orders activate at ts_ms + 1; cancels take effect at ts_ms + 1.
+Bug fixes (v1.1):
+  - Bug #1 fix (mode == 3 bb_b_soft_unload): Heavy inventory (u >= 3) anchors closing quotes to
+    live market (min(avg_entry + offset, mid_band + offset) for u=3..4; live BBO unload lock at u>=5)
+    instead of historical avg_entry_tick stranded +3000 bp above a crashing market.
+  - Bug #2 fix (mode == 2 & 3 unload hysteresis lock): Once triggered at u > 4.2 (or adverse 15m
+    breakout with u > 2.2), unloading_long / unloading_short locks out ALL add-on orders on that
+    side until inventory drops to <= 1.0 unit (+ 10m cooldown), eliminating 5->4->5->4 sawtooth bleed.
 """
 import math
-import numpy as np
 import os
 os.environ.setdefault('NUMBA_OPT', '1')
+import numpy as np
 from numba import njit
 
 from bb_signals import (
@@ -22,10 +21,11 @@ from bb_signals import (
 )
 
 BASIS_WIN = 120          # 120 * 5s = 600s = 10 min rolling USDT-USDC basis
-MIN_LIFE_MS = 15_000     # 15s min order life (bypassed immediately on fill)
+MIN_LIFE_MS = 15_000     # 15s min order life (bypassed immediately on fill / urgent unload)
 SUB_CD_MS = 50           # 50ms per-side submit cooldown
 LAT_MS = 1               # 1ms order & cancel latency
 SR_CD_MS = 180_000       # 3m S/R break cooldown
+UNLOAD_CD_MS = 600_000   # 10m same-side cooldown after finishing an unload lock cycle
 HOUR_MS = 3_600_000
 DAY_MS = 86_400_000
 
@@ -46,21 +46,38 @@ def _round_lot(qty, lot):
 
 
 @njit(cache=False)
+def update_unload_locks(mode, reg, q_units, sr_block_l, sr_block_s, ts,
+                        unloading_l, unloading_s, cd_l_until, cd_s_until):
+    """Stateful hysteresis unload lock: prevents 5->4->5->4 sawtooth re-buying."""
+    if mode not in (2, 3):
+        return False, False, cd_l_until, cd_s_until
+
+    adverse_dn = (reg == -3) or (mode == 2 and sr_block_l)
+    adverse_up = (reg == 3) or (mode == 2 and sr_block_s)
+
+    if q_units > 4.2 or (mode == 2 and adverse_dn and q_units > 2.2):
+        unloading_l = True
+    elif unloading_l and q_units <= 1.05:
+        unloading_l = False
+        cd_l_until = ts + UNLOAD_CD_MS
+
+    if q_units < -4.2 or (mode == 2 and adverse_up and q_units < -2.2):
+        unloading_s = True
+    elif unloading_s and q_units >= -1.05:
+        unloading_s = False
+        cd_s_until = ts + UNLOAD_CD_MS
+
+    return unloading_l, unloading_s, cd_l_until, cd_s_until
+
+
+@njit(cache=False)
 def compute_cont_quotes(
     mode, reg, q_units, max_units, avg_entry_tick,
     mid_band_tick, band_half_ticks, inst_fair_tick,
     bb_c, ba_c, px_per_bp, sr_block_l, sr_block_s,
+    unloading_l, unloading_s, cd_l_active, cd_s_active,
 ):
-    """Compute (allow_b, b_tick, allow_a, a_tick, mid_open_b, mid_open_a, urgent_unload).
-
-    Modes:
-      1 = bb_b_raw:            Pure Round 1/2 half-channel grid, fixed 0.85H TP, no unload.
-      2 = bb_b_passive_unload: Pure bb_b for u<=3.2; for u>3.2 or adverse 15m breakout:
-                               pause add-ons + 0% Maker passive unload (0 Taker stops!).
-      3 = bb_b_soft_unload:    Smooth TP taper (0.85->0.70->0.40->0.10->-0.10), 0 Taker stops,
-                               pause add-ons on 15m breakout.
-      4 = r2_ou_glft:          Full-channel OU-GLFT (alpha=0.65 -> 0 on breakout, skew=0.22H / 1.5x).
-    """
+    """Compute (allow_b, b_tick, allow_a, a_tick, mid_open_b, mid_open_a, urgent_unload)."""
     upper_t = mid_band_tick + band_half_ticks
     lower_t = mid_band_tick - band_half_ticks
     min_open_edge = 3.5 * px_per_bp
@@ -77,7 +94,6 @@ def compute_cont_quotes(
     mid_open_a = False
 
     if mode == 4:
-        # Route 2: Full-channel OU-GLFT
         is_brk_up = (reg == 3)
         is_brk_dn = (reg == -3)
         alpha_eff = 0.0 if (is_brk_up or is_brk_dn) else 0.65
@@ -100,9 +116,9 @@ def compute_cont_quotes(
         allow_open_l = True
         allow_open_s = True
         if mode in (2, 3):
-            if reg == -3 or (mode == 2 and sr_block_l):
+            if reg == -3 or (mode == 2 and sr_block_l) or unloading_l or cd_l_active:
                 allow_open_l = False
-            if reg == 3 or (mode == 2 and sr_block_s):
+            if reg == 3 or (mode == 2 and sr_block_s) or unloading_s or cd_s_active:
                 allow_open_s = False
 
         allow_b = is_closing_b or (allow_open_l and q_units < max_units - 0.05)
@@ -113,35 +129,39 @@ def compute_cont_quotes(
         raw_b = lower_t
         raw_a = upper_t
 
-        # Bid side
+        # Bid side (closing short or opening long)
         if is_closing_b:
             u = -q_units
-            adverse_brk = (reg == 3) or (mode == 2 and sr_block_s)
             if mode == 1:
                 t_tp = avg_entry_tick - 0.85 * band_half_ticks
                 raw_b = mid_band_tick if mid_band_tick < t_tp else t_tp
             elif mode == 2:
-                if u > 4.2 or (adverse_brk and u > 2.2):
+                if unloading_s:
                     raw_b = float(ba_c - 1) if (ba_c - bb_c) >= 2 else float(bb_c)
                     urgent_unload = True
                 elif u > 3.2:
-                    raw_b = avg_entry_tick - 0.15 * band_half_ticks
+                    t1 = avg_entry_tick - 0.15 * band_half_ticks
+                    raw_b = mid_band_tick if mid_band_tick > t1 else t1
                 else:
                     t_tp = avg_entry_tick - 0.85 * band_half_ticks
                     raw_b = mid_band_tick if mid_band_tick < t_tp else t_tp
             else:
-                if u <= 1.2:
+                # mode == 3 (bb_b_soft_unload): live-market anchor for heavy inventory u >= 3
+                if unloading_s:
+                    raw_b = float(ba_c - 1) if (ba_c - bb_c) >= 2 else float(bb_c)
+                    urgent_unload = True
+                elif u <= 1.2:
                     t_tp = avg_entry_tick - 0.85 * band_half_ticks
                     raw_b = mid_band_tick if mid_band_tick < t_tp else t_tp
                 elif u <= 2.2:
-                    raw_b = avg_entry_tick - 0.70 * band_half_ticks
+                    raw_b = avg_entry_tick - 0.65 * band_half_ticks
                 elif u <= 3.2:
-                    raw_b = avg_entry_tick - 0.40 * band_half_ticks
-                elif u <= 4.2:
-                    raw_b = avg_entry_tick - 0.10 * band_half_ticks
+                    t_e = avg_entry_tick - 0.40 * band_half_ticks
+                    t_m = mid_band_tick - 0.50 * band_half_ticks
+                    raw_b = t_e if t_e > t_m else t_m
                 else:
-                    raw_b = avg_entry_tick + 0.10 * band_half_ticks
-                    urgent_unload = True
+                    t_e = avg_entry_tick - 0.10 * band_half_ticks
+                    raw_b = t_e if t_e > mid_band_tick else mid_band_tick
         elif allow_b:
             if q_units <= 0.05:
                 if use_up_l:
@@ -156,35 +176,39 @@ def compute_cont_quotes(
                     step_q = (q_units - 1.0) if q_units >= 1.5 else q_units
                     raw_b = lower_t - 0.75 * band_half_ticks * step_q
 
-        # Ask side
+        # Ask side (closing long or opening short)
         if is_closing_a:
             u = q_units
-            adverse_brk = (reg == -3) or (mode == 2 and sr_block_l)
             if mode == 1:
                 t_tp = avg_entry_tick + 0.85 * band_half_ticks
                 raw_a = mid_band_tick if mid_band_tick > t_tp else t_tp
             elif mode == 2:
-                if u > 4.2 or (adverse_brk and u > 2.2):
+                if unloading_l:
                     raw_a = float(bb_c + 1) if (ba_c - bb_c) >= 2 else float(ba_c)
                     urgent_unload = True
                 elif u > 3.2:
-                    raw_a = avg_entry_tick + 0.15 * band_half_ticks
+                    t1 = avg_entry_tick + 0.15 * band_half_ticks
+                    raw_a = mid_band_tick if mid_band_tick < t1 else t1
                 else:
                     t_tp = avg_entry_tick + 0.85 * band_half_ticks
                     raw_a = mid_band_tick if mid_band_tick > t_tp else t_tp
             else:
-                if u <= 1.2:
+                # mode == 3 (bb_b_soft_unload): live-market anchor for heavy inventory u >= 3
+                if unloading_l:
+                    raw_a = float(bb_c + 1) if (ba_c - bb_c) >= 2 else float(ba_c)
+                    urgent_unload = True
+                elif u <= 1.2:
                     t_tp = avg_entry_tick + 0.85 * band_half_ticks
                     raw_a = mid_band_tick if mid_band_tick > t_tp else t_tp
                 elif u <= 2.2:
-                    raw_a = avg_entry_tick + 0.70 * band_half_ticks
+                    raw_a = avg_entry_tick + 0.65 * band_half_ticks
                 elif u <= 3.2:
-                    raw_a = avg_entry_tick + 0.40 * band_half_ticks
-                elif u <= 4.2:
-                    raw_a = avg_entry_tick + 0.10 * band_half_ticks
+                    t_e = avg_entry_tick + 0.40 * band_half_ticks
+                    t_m = mid_band_tick + 0.50 * band_half_ticks
+                    raw_a = t_e if t_e < t_m else t_m
                 else:
-                    raw_a = avg_entry_tick - 0.10 * band_half_ticks
-                    urgent_unload = True
+                    t_e = avg_entry_tick + 0.10 * band_half_ticks
+                    raw_a = t_e if t_e < mid_band_tick else mid_band_tick
         elif allow_a:
             if q_units >= -0.05:
                 if use_dn_s:
@@ -239,14 +263,8 @@ def run_continuous_agg_replay(
     mode, k_bb, min_band_bp,
     out_hour_snaps, out_hour_eq, diag,
 ):
-    """Run continuous strict trade-through replay across merged USDT/USDC aggTrades.
-
-    ev_asset: 0 = USDC aggTrade, 1 = USDT aggTrade.
-    out_hour_snaps: shape (n_hours + 1, 3) -> [pos_c, mid_c_px, mid_u_px]
-    out_hour_eq:    shape (n_hours + 1,)   -> continuous mark-to-market equity (before funding)
-    """
     n_ev = ev_ts_ms.shape[0]
-    warmup_end_ms = start_ms + 600_000  # 10m warmup for 600s basis
+    warmup_end_ms = start_ms + 600_000
     dust = 0.5 * lot_c
 
     bb1_ring = np.zeros(BB1_WIN, np.float64)
@@ -289,12 +307,15 @@ def run_continuous_agg_replay(
     cur_15m_mins = 0
     sr_break_dn_until = start_ms - 1
     sr_break_up_until = start_ms - 1
+    unloading_l = False
+    unloading_s = False
+    cd_l_until = start_ms - 1
+    cd_s_until = start_ms - 1
 
     last_u_px = np.nan
     last_c_px = np.nan
     bb_c = ba_c = -1
 
-    # Single active order state per side (with 1ms submit & cancel latency)
     b_exists = False
     b_px_tick = 0
     b_qty = 0.0
@@ -334,7 +355,6 @@ def run_continuous_agg_replay(
         px = ev_px[i]
         ibm = ev_ibm[i]
 
-        # Expire pending cancels whose 1ms latency has elapsed
         if b_exists and b_cxl_pending and ts >= b_cxl_eff_ms:
             b_exists = False
             b_cxl_pending = False
@@ -342,7 +362,6 @@ def run_continuous_agg_replay(
             a_exists = False
             a_cxl_pending = False
 
-        # Catch up 5s & 60s & hourly clocks strictly causally BEFORE processing event at ts
         while next_5s <= ts:
             if math.isfinite(last_u_px):
                 if last_u_px > cur_15m_hi:
@@ -425,7 +444,6 @@ def run_continuous_agg_replay(
                     stuck_streak = 0
             next_hr += 1
 
-        # Process trade event
         just_filled = False
         if asset == 1:
             last_u_px = px
@@ -441,7 +459,6 @@ def run_continuous_agg_replay(
                 if bb_c >= ba_c or bb_c < 0:
                     bb_c = ba_c - 1
 
-            # STRICT TRADE-THROUGH FILL CHECK (tr_tick < ord_b for Buy, tr_tick > ord_a for Sell)
             if b_exists and ts >= b_act_ms and tr_tick < b_px_tick:
                 fill_px = b_px_tick * tick_c
                 prev_pos = pos_c
@@ -514,7 +531,6 @@ def run_continuous_agg_replay(
         if ts < warmup_end_ms or bb_c <= 0 or ba_c <= bb_c or not math.isfinite(cur_basis) or not math.isfinite(mu_1m_u) or not math.isfinite(last_u_px):
             continue
 
-        # Update quotes
         mid_c = 0.5 * (bb_c + ba_c)
         inst_fair_tick = (last_u_px - cur_basis) / tick_c
         mid_band_tick = (mu_1m_u - cur_basis) / tick_c
@@ -531,11 +547,18 @@ def run_continuous_agg_replay(
         z_15m = ((last_u_px - mu_15m_u) / std_15m_u) if (math.isfinite(mu_15m_u) and std_15m_u > 0.0) else 0.0
         reg = classify_15m_regime(z_15m, slope_15m, bw_ratio_15m)
         q_units = pos_c / order_qty
+        sr_l = ts < sr_break_dn_until
+        sr_s = ts < sr_break_up_until
+
+        unloading_l, unloading_s, cd_l_until, cd_s_until = update_unload_locks(
+            mode, reg, q_units, sr_l, sr_s, ts, unloading_l, unloading_s, cd_l_until, cd_s_until,
+        )
 
         allow_b, want_b, allow_a, want_a, mid_ob, mid_oa, urgent_u = compute_cont_quotes(
             mode, reg, q_units, max_units, avg_entry_tick,
             mid_band_tick, band_half_ticks, inst_fair_tick,
-            bb_c, ba_c, px_per_bp, ts < sr_break_dn_until, ts < sr_break_up_until,
+            bb_c, ba_c, px_per_bp, sr_l, sr_s,
+            unloading_l, unloading_s, ts < cd_l_until, ts < cd_s_until,
         )
 
         min_open_edge = 3.5 * px_per_bp
@@ -543,7 +566,6 @@ def run_continuous_agg_replay(
             min_open_edge = 2.0
         eff_min_life_ns = 0 if (just_filled or urgent_u) else (MIN_LIFE_MS * 1_000_000)
 
-        # Bid order lifecycle
         if b_exists and not b_cxl_pending:
             age_ns = (ts - b_sub_ms) * 1_000_000
             if should_cancel_bb_order(
@@ -565,7 +587,6 @@ def run_continuous_agg_replay(
             last_sub_b_ms = ts
             diag[0] += 1
 
-        # Ask order lifecycle
         if a_exists and not a_cxl_pending:
             age_ns = (ts - a_sub_ms) * 1_000_000
             if should_cancel_bb_order(
@@ -587,7 +608,6 @@ def run_continuous_agg_replay(
             last_sub_a_ms = ts
             diag[0] += 1
 
-    # Final snapshot
     end_px = last_c_px if math.isfinite(last_c_px) else 0.0
     end_eq = bal_c + pos_c * end_px
     if end_eq > peak_eq:
