@@ -1,0 +1,144 @@
+name: Continuous 30-Day aggTrades Calibration & Multi-Coin Non-Stop Replay
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bollinger_mm/continuous_agg_engine.py"
+      - "bollinger_mm/continuous_agg_task.py"
+      - "bollinger_mm/test_continuous_agg.py"
+      - ".github/workflows/continuous-bb.yml"
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'JSON list of USDC symbols'
+        default: '["ETHFIUSDC","ENAUSDC","NEARUSDC","HBARUSDC","TIAUSDC"]'
+      start_day:
+        description: 'Start date (UTC YYYY-MM-DD)'
+        default: '2026-11-01'
+      end_day:
+        description: 'End date inclusive (UTC YYYY-MM-DD)'
+        default: '2026-11-30'
+
+permissions:
+  contents: read
+
+env:
+  START_DAY: ${{ github.event.inputs.start_day || '2026-11-01' }}
+  END_DAY: ${{ github.event.inputs.end_day || '2026-11-30' }}
+
+jobs:
+  test_and_calibrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      symbols: ${{ steps.cfg.outputs.symbols }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numba numpy pandas
+      - name: Unit tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm
+        run: python bollinger_mm/test_continuous_agg.py
+      - name: Stage 1 L2 vs aggTrades Same-Day Calibration (6 Coin-Days)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python -u bollinger_mm/continuous_agg_task.py --calibrate --out out/calib_l2_vs_agg.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cont-calib
+          path: out/
+          retention-days: 30
+      - id: cfg
+        shell: bash
+        env:
+          IN_SYMS: ${{ github.event.inputs.symbols || '["ETHFIUSDC","ENAUSDC","NEARUSDC","HBARUSDC","TIAUSDC"]' }}
+        run: echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
+
+  continuous_30d:
+    needs: test_and_calibrate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        symbol: ${{ fromJSON(needs.test_and_calibrate.outputs.symbols) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numba numpy pandas
+      - name: Continuous 30d Replay (${{ matrix.symbol }} ${{ env.START_DAY }}..${{ env.END_DAY }})
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python -u bollinger_mm/continuous_agg_task.py \
+            --symbol "${{ matrix.symbol }}" \
+            --start-day "$START_DAY" \
+            --end-day "$END_DAY" \
+            --out "out/cont_${{ matrix.symbol }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cont-${{ matrix.symbol }}
+          path: out/
+          retention-days: 30
+
+  aggregate:
+    needs: [test_and_calibrate, continuous_30d]
+    if: always() && needs.test_and_calibrate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numpy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cont-*
+          path: all
+          merge-multiple: true
+      - name: Aggregate Calibration + 30-Day Continuous Report
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm
+        run: |
+          set -euo pipefail
+          mkdir -p bollinger_mm/results
+          python bollinger_mm/continuous_agg_task.py \
+            --aggregate all \
+            --out bollinger_mm/results/continuous_30d_summary.json \
+            --out-md bollinger_mm/results/continuous_30d_summary.md
+          cat bollinger_mm/results/continuous_30d_summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Commit continuous 30-day summary to bollinger_mm/results/ [skip ci]
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bollinger_mm/results/continuous_30d_summary.md bollinger_mm/results/continuous_30d_summary.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(bollinger_mm): archive continuous 30d aggTrades summary for run ${{ github.run_id }} [skip ci]"
+          git pull --rebase origin main
+          git push origin main
