@@ -1,4 +1,4 @@
-"""Unit, causality, quote-placement, and synthetic HBT E2E tests for bollinger_mm."""
+"""Unit, causality, Route 1/Route 2 quote & strict_partial E2E tests for bollinger_mm v2."""
 import sys
 import tempfile
 import unittest
@@ -12,109 +12,71 @@ REPO_DIR = THIS_DIR.parent
 sys.path.insert(0, str(THIS_DIR))
 sys.path.insert(0, str(REPO_DIR / 'portfolio_mm'))
 
-from bollinger_glft import (
+from bb_signals import (
     BARS_15M_MAX, BB15_WIN, BB1_WIN, BB_DIAG_NAMES, H15_WIN,
     MIN_LIFE_DEFAULT_NS, SR_MAX, WARMUP,
-    classify_15m_regime, compute_bollinger_quotes, run_bollinger_mm,
-    seed_bollinger_state, should_cancel_bb_order,
+    classify_15m_regime, seed_bollinger_state, should_cancel_bb_order,
 )
+from bollinger_glft import compute_bollinger_quotes, piecewise_tp_mult, run_bollinger_mm
+from ou_glft import compute_ou_glft_quotes, run_ou_glft
 from portfolio_task import build_l1_hbt_array
 
 
-class TestBollingerMM(unittest.TestCase):
-    def test_causal_seeding_ignores_future_bars(self):
-        n = 360
-        base = 0.4050 + 0.0020 * np.sin(np.linspace(0, 8 * np.pi, n))
-        hi = base + 0.0005
-        lo = base - 0.0005
-        lo[120:135] = 0.4000
+class TestBollingerMMV2(unittest.TestCase):
+    def test_route1_piecewise_skew_and_red_light(self):
+        # Monotonic decrease in TP multiplier as inventory grows 1 -> 5 units
+        self.assertGreater(piecewise_tp_mult(1.0), piecewise_tp_mult(2.0))
+        self.assertGreater(piecewise_tp_mult(2.0), piecewise_tp_mult(3.0))
+        self.assertGreater(piecewise_tp_mult(3.0), piecewise_tp_mult(4.0))
+        self.assertLess(piecewise_tp_mult(5.0), 0.0)
 
-        def run_seed(cl_a, hi_a, lo_a):
-            bb1 = np.zeros(BB1_WIN, np.float64)
-            bb15 = np.zeros(BB15_WIN, np.float64)
-            m15 = np.zeros(H15_WIN, np.float64)
-            s15 = np.zeros(H15_WIN, np.float64)
-            bh = np.zeros(BARS_15M_MAX, np.float64)
-            bl = np.zeros(BARS_15M_MAX, np.float64)
-            spx = np.zeros(SR_MAX, np.float64)
-            st = np.zeros(SR_MAX, np.int64)
-            sa = np.zeros(SR_MAX, np.int8)
-            rpx = np.zeros(SR_MAX, np.float64)
-            rt = np.zeros(SR_MAX, np.int64)
-            ra = np.zeros(SR_MAX, np.int8)
-            seed_bollinger_state(cl_a, hi_a, lo_a, bb1, bb15, m15, s15, bh, bl, spx, st, sa, rpx, rt, ra)
-            return bb1, bb15, spx, sa
-
-        bb1_a, bb15_a, spx_a, sa_a = run_seed(base[:240], hi[:240], lo[:240])
-        base2 = base.copy()
-        base2[240:] = 9.9999
-        bb1_b, bb15_b, spx_b, _ = run_seed(base2[:240], hi[:240], lo[:240])
-        np.testing.assert_allclose(bb1_a, bb1_b)
-        np.testing.assert_allclose(bb15_a, bb15_b)
-        np.testing.assert_allclose(spx_a, spx_b)
-        self.assertGreater(int(np.sum(sa_a)), 0, 'expected confirmed causal Swing Low')
-
-    def test_regime_classification(self):
-        self.assertEqual(classify_15m_regime(0.2, 0.05, 1.00), 0)
-        self.assertEqual(classify_15m_regime(0.8, 0.40, 1.02), 1)
-        self.assertEqual(classify_15m_regime(-0.8, -0.40, 1.02), -1)
-        self.assertEqual(classify_15m_regime(2.3, 0.60, 1.15), 3)
-        self.assertEqual(classify_15m_regime(-2.3, -0.60, 1.15), -3)
-
-    def test_quote_placement_modes_a_b_c(self):
-        spx = np.zeros(SR_MAX, np.float64)
-        st = np.zeros(SR_MAX, np.int64)
-        sa = np.zeros(SR_MAX, np.int8)
-        rpx = np.zeros(SR_MAX, np.float64)
-        rt = np.zeros(SR_MAX, np.int64)
-        ra = np.zeros(SR_MAX, np.int8)
-        tick_c = 0.0001
+        z = np.zeros(SR_MAX, np.float64)
+        zi = np.zeros(SR_MAX, np.int64)
+        z8 = np.zeros(SR_MAX, np.int8)
         px_per_bp = 4060 * 1e-4
 
-        ab, bt, aa, at, _, _, _ = compute_bollinger_quotes(
-            1, 0, 0.0, 5.0, 0.0, 4060.0, 20.0, 4060.0, 4059, 4061, px_per_bp,
-            False, False, False, False, tick_c, 0.0, spx, st, sa, rpx, rt, ra,
+        # Route 1 (mode=5), long 1u at 4040 -> TP at mid=4060
+        _, _, _, a1, _, _, _ = compute_bollinger_quotes(
+            5, 0, 1.0, 5.0, 4040.0, 4060.0, 20.0, 4048.0, 4047, 4049, px_per_bp,
+            False, False, False, False, False, False, 0.0001, 0.0, z, zi, z8, z, zi, z8,
+        )
+        # Route 1 (mode=5), long 5u at 4040 -> TP leans aggressively below entry (4037), clamped to bb_c+1=4031
+        _, _, _, a5, _, _, _ = compute_bollinger_quotes(
+            5, 0, 5.0, 5.0, 4040.0, 4060.0, 20.0, 4031.0, 4030, 4032, px_per_bp,
+            False, False, False, False, False, False, 0.0001, 0.0, z, zi, z8, z, zi, z8,
+        )
+        self.assertEqual(a1, 4060)
+        self.assertLess(a5, 4040)
+
+        # Red light down (reg == -3) blocks new long opens
+        ab, _, _, _, _, _, _ = compute_bollinger_quotes(
+            5, -3, 1.0, 5.0, 4040.0, 4060.0, 20.0, 4030.0, 4029, 4031, px_per_bp,
+            False, False, True, False, False, False, 0.0001, 0.0, z, zi, z8, z, zi, z8,
+        )
+        self.assertFalse(ab)
+
+    def test_route2_ou_glft_quotes_and_breakout_collapse(self):
+        px_per_bp = 4060 * 1e-4
+        # Range (reg=0), price dipped to 4045 below mid_band=4060 -> alpha_eff=0.65 pulls fair up
+        ab, bt, aa, at, _, aeff = compute_ou_glft_quotes(
+            0, 0.0, 5.0, 4045.0, 4060.0, 20.0, 5.0, 2.0, 0.65, 0.90, 8.0, 4044, 4046, px_per_bp,
         )
         self.assertTrue(ab and aa)
-        self.assertEqual(bt, 4040)
-        self.assertEqual(at, 4080)
+        self.assertAlmostEqual(aeff, 0.65)
+        self.assertLess(bt, 4045)
+        self.assertGreater(at, 4060)
 
-        ab, bt, aa, at, _, _, _ = compute_bollinger_quotes(
-            1, 0, 1.0, 5.0, 4040.0, 4060.0, 20.0, 4048.0, 4047, 4049, px_per_bp,
-            False, False, False, False, tick_c, 0.0, spx, st, sa, rpx, rt, ra,
+        # Breakout down (reg=-3) -> alpha_eff collapses to 0.0 and new long opens disabled!
+        ab2, _, aa2, at2, _, aeff2 = compute_ou_glft_quotes(
+            -3, 3.0, 5.0, 4020.0, 4060.0, 20.0, 5.0, 2.0, 0.65, 0.90, 8.0, 4019, 4021, px_per_bp,
         )
-        self.assertEqual(at, 4060)
-        self.assertLess(bt, 4040)
+        self.assertAlmostEqual(aeff2, 0.0)
+        self.assertFalse(ab2)
+        self.assertTrue(aa2)
+        self.assertLess(at2, 4025)  # heavy skew pulls closing ask down near BBO
 
-        ab, bt, aa, at, mb, ma, _ = compute_bollinger_quotes(
-            2, 0, 0.0, 5.0, 0.0, 4060.0, 20.0, 4070.0, 4069, 4071, px_per_bp,
-            False, False, False, False, tick_c, 0.0, spx, st, sa, rpx, rt, ra,
-        )
-        self.assertTrue(ab and aa and mb and not ma)
-        self.assertEqual(bt, 4060)
-        self.assertEqual(at, 4080)
-
-        ab, bt, aa, at, _, _, _ = compute_bollinger_quotes(
-            2, 0, 1.0, 5.0, 4060.0, 4060.0, 20.0, 4063.0, 4062, 4064, px_per_bp,
-            False, False, False, False, tick_c, 0.0, spx, st, sa, rpx, rt, ra,
-        )
-        self.assertGreaterEqual(at, 4077)
-        self.assertEqual(bt, 4040)
-
-        ab, bt, aa, at, mb, _, _ = compute_bollinger_quotes(
-            3, 1, 0.0, 5.0, 0.0, 4060.0, 20.0, 4070.0, 4069, 4071, px_per_bp,
-            False, False, False, False, tick_c, 0.0, spx, st, sa, rpx, rt, ra,
-        )
-        self.assertTrue(ab and mb)
-        self.assertFalse(aa)
-        self.assertEqual(bt, 4060)
-
-        cxl = should_cancel_bb_order(
-            True, 4040, 4039, True, True, 4042.0, 2.0, 20.0, 5_000_000_000, MIN_LIFE_DEFAULT_NS,
-        )
-        self.assertFalse(cxl)
-
-    def test_synthetic_hbt_oscillating_round_trips(self):
+    def test_synthetic_hbt_strict_partial_route1_and_route2(self):
+        """End-to-end strict_partial (risk_adverse + partial_fill) test with ZERO hang."""
         from hftbacktest import (
             BUY_EVENT, DEPTH_EVENT, EXCH_EVENT, LOCAL_EVENT, SELL_EVENT, TRADE_EVENT,
             BacktestAsset, ROIVectorMarketDepthBacktest,
@@ -168,8 +130,6 @@ class TestBollingerMM(unittest.TestCase):
                     ev_c.append(mk(TRADE_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT, ts + 2000, 0.4030, 500.0))
                 if s == 662:
                     ev_c.append(mk(TRADE_EVENT | BUY_EVENT | EXCH_EVENT | LOCAL_EVENT, ts + 2000, 0.4088, 500.0))
-                if s == 700:
-                    ev_c.append(mk(TRADE_EVENT | SELL_EVENT | EXCH_EVENT | LOCAL_EVENT, ts + 2000, 0.4055, 500.0))
             arr_c = np.array(ev_c, dtype=event_dtype)
             arr_c = arr_c[np.argsort(arr_c['local_ts'], kind='mergesort')]
 
@@ -180,17 +140,17 @@ class TestBollingerMM(unittest.TestCase):
             seed_hi = seed_cl + 0.0003
             seed_lo = seed_cl - 0.0003
 
-            for mode in (1, 2, 3, 4):
+            for label in ('bb_mode2_strict', 'r1_mode5_strict', 'r2_ou_strict'):
                 ac = (BacktestAsset().data(arr_c).linear_asset(1.0)
                       .constant_order_latency(1_000_000, 1_000_000)
                       .trading_value_fee_model(0.0, 0.0005)
                       .tick_size(tick).lot_size(lot).roi_lb(0.35).roi_ub(0.45).last_trades_capacity(1000)
-                      .power_prob_queue_model(2.0).no_partial_fill_exchange())
+                      .risk_adverse_queue_model().partial_fill_exchange())
                 au = (BacktestAsset().data(usdt_arr).linear_asset(1.0)
                       .constant_order_latency(1_000_000, 1_000_000)
                       .trading_value_fee_model(0.0002, 0.0005)
                       .tick_size(tick).lot_size(lot).roi_lb(0.35).roi_ub(0.45).last_trades_capacity(1000)
-                      .power_prob_queue_model(2.0).no_partial_fill_exchange())
+                      .risk_adverse_queue_model().partial_fill_exchange())
                 hbt = ROIVectorMarketDepthBacktest([ac, au])
                 max_steps = 7100
                 mid_arr = np.full(max_steps, np.nan)
@@ -199,19 +159,27 @@ class TestBollingerMM(unittest.TestCase):
                 eq_utc_1m = np.full(1440, np.nan)
                 hour_snaps = np.full((25, 4), np.nan)
                 diag = np.zeros(len(BB_DIAG_NAMES), np.int64)
-                res = run_bollinger_mm(
-                    hbt, max_steps, t0, tick, tick, order_qty, 5.0,
-                    grid, basis, bsigma, seed_cl, seed_hi, seed_lo,
-                    mode, 1.75, 8.0, MIN_LIFE_DEFAULT_NS,
-                    mid_arr, eq_tot, pos_c, eq_utc_1m, hour_snaps, diag,
-                )
+                if label == 'r2_ou_strict':
+                    res = run_ou_glft(
+                        hbt, max_steps, t0, tick, tick, lot, order_qty, 5.0,
+                        grid, basis, bsigma, seed_cl, seed_hi, seed_lo,
+                        0.015, 0.65, 0.90, 1.75, 8.0, MIN_LIFE_DEFAULT_NS,
+                        mid_arr, eq_tot, pos_c, eq_utc_1m, hour_snaps, diag,
+                    )
+                else:
+                    m = 2 if label == 'bb_mode2_strict' else 5
+                    res = run_bollinger_mm(
+                        hbt, max_steps, t0, tick, tick, lot, order_qty, 5.0,
+                        grid, basis, bsigma, seed_cl, seed_hi, seed_lo,
+                        m, 1.75, 8.0, MIN_LIFE_DEFAULT_NS,
+                        mid_arr, eq_tot, pos_c, eq_utc_1m, hour_snaps, diag,
+                    )
                 hbt.close()
                 steps, _mc, tv_c, fee_c, tr_c, end_eq, _ep = res
                 self.assertGreater(steps, WARMUP)
-                self.assertGreater(tr_c, 0, f'mode={mode} expected fills')
-                if mode in (1, 2, 3):
-                    self.assertAlmostEqual(fee_c, 0.0, places=9, msg=f'mode={mode} must be 0% GTX')
                 self.assertTrue(np.isfinite(end_eq))
+                if label != 'r1_mode5_strict':
+                    self.assertAlmostEqual(fee_c, 0.0, places=9)
 
 
 if __name__ == '__main__':

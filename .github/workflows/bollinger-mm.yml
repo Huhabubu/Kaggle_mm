@@ -1,4 +1,4 @@
-name: Bollinger Half-Channel & 15m Regime-Switching MM Backtest
+name: Multi-Coin Route 1 vs Route 2 (OU-GLFT) + strict_partial Audit
 
 on:
   push:
@@ -10,10 +10,10 @@ on:
     inputs:
       symbols:
         description: 'JSON list of USDC symbols'
-        default: '["ETHFIUSDC"]'
+        default: '["ETHFIUSDC","TIAUSDC","HBARUSDC","ENAUSDC","NEARUSDC"]'
       days:
         description: 'JSON list of Tardis first-of-month free days'
-        default: '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]'
+        default: '["2026-01-01","2026-02-01","2026-04-01","2026-06-01","2026-08-01","2026-09-01"]'
       hours:
         description: 'Replay hours per day'
         default: '24'
@@ -46,15 +46,15 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
-      - name: Unit, causality & synthetic HBT E2E tests
+      - name: Unit, Route 1/Route 2 & strict_partial E2E tests
         env:
           PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
         run: python bollinger_mm/test_bollinger_mm.py
       - id: cfg
         shell: bash
         env:
-          IN_SYMS: ${{ github.event.inputs.symbols || '["ETHFIUSDC"]' }}
-          IN_DAYS: ${{ github.event.inputs.days || '["2026-01-01","2026-02-01","2026-03-01","2026-04-01","2026-05-01","2026-06-01","2026-07-01","2026-08-01","2026-09-01","2026-10-01","2026-11-01"]' }}
+          IN_SYMS: ${{ github.event.inputs.symbols || '["ETHFIUSDC","TIAUSDC","HBARUSDC","ENAUSDC","NEARUSDC"]' }}
+          IN_DAYS: ${{ github.event.inputs.days || '["2026-01-01","2026-02-01","2026-04-01","2026-06-01","2026-08-01","2026-09-01"]' }}
         run: |
           echo "symbols=$IN_SYMS" >> "$GITHUB_OUTPUT"
           echo "days=$IN_DAYS" >> "$GITHUB_OUTPUT"
@@ -62,7 +62,7 @@ jobs:
   backtest:
     needs: test
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -83,7 +83,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
-      - name: Bollinger vs GLFT L2 (${{ matrix.symbol }} ${{ matrix.day }})
+      - name: Route1 vs Route2 L2 (${{ matrix.symbol }} ${{ matrix.day }})
         env:
           PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
         run: |
@@ -94,11 +94,11 @@ jobs:
             --day "${{ matrix.day }}" \
             --hours "$HOURS" \
             --work "$RUNNER_TEMP/bb_work" \
-            --out "out/bb_${{ matrix.symbol }}_${{ matrix.day }}.json"
+            --out "out/bb2_${{ matrix.symbol }}_${{ matrix.day }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bb-${{ matrix.symbol }}-${{ matrix.day }}
+          name: bb2-${{ matrix.symbol }}-${{ matrix.day }}
           path: out/
           if-no-files-found: warn
           retention-days: 30
@@ -124,10 +124,10 @@ jobs:
       - run: python -m pip install -q hftbacktest==2.4.4 numba numpy pandas
       - uses: actions/download-artifact@v4
         with:
-          pattern: bb-*
+          pattern: bb2-*
           path: all
           merge-multiple: true
-      - name: Aggregate Bollinger vs GLFT 11-Month Report
+      - name: Aggregate Multi-Coin Route 1 vs Route 2 Report
         env:
           PYTHONPATH: ${{ github.workspace }}/bollinger_mm:${{ github.workspace }}/portfolio_mm:${{ github.workspace }}/mm_src/research/usdc_perp_glft_min:${{ github.workspace }}/mm_src/scripts
         run: |
@@ -136,7 +136,7 @@ jobs:
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: bollinger-summary
+          name: bollinger-v2-summary
           path: |
             summary.json
             summary.md

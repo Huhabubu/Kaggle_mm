@@ -1,4 +1,4 @@
-"""11-Month ETHFIUSDC Bollinger Half-Channel vs GLFT Baseline L2 Backtest Runner."""
+"""Multi-Coin Route 1 (Piecewise-Skew Bollinger) vs Route 2 (OU-GLFT) + strict_partial L2 Runner."""
 import argparse
 import io
 import json
@@ -21,7 +21,9 @@ REPO_DIR = THIS_DIR.parent
 sys.path.insert(0, str(THIS_DIR))
 sys.path.insert(0, str(REPO_DIR / 'portfolio_mm'))
 
-from bollinger_glft import BB_DIAG_NAMES, MIN_LIFE_DEFAULT_NS, run_bollinger_mm
+from bb_signals import BB_DIAG_NAMES, MIN_LIFE_DEFAULT_NS
+from bollinger_glft import run_bollinger_mm
+from ou_glft import run_ou_glft
 from portfolio_glft import DIAG_NAMES as GLFT_DIAG_NAMES, run_portfolio_glft
 from portfolio_task import (
     EXCHANGE, STEPS_PER_HOUR, TARGET_ORDER_USDC,
@@ -37,14 +39,15 @@ from tardis_segmented_hbt import convert_fuse_parts
 MAX_UNITS = 5.0
 LAT_NS = 1_000_000
 
+# (name, engine, cfg, ex_mode)
 ARMS = (
-    ('ref_a1_glft',        'glft', 'a1_single_12s', 'power_nopartial'),
-    ('ref_a3_glft',        'glft', 'a3_asym_12s',   'power_nopartial'),
-    ('bb_a_outer_mid',     'bb',   1,               'power_nopartial'),
-    ('bb_b_half_grid',     'bb',   2,               'power_nopartial'),
-    ('bb_c_regime_switch', 'bb',   3,               'power_nopartial'),
-    ('bb_d_full_sr_stop',  'bb',   4,               'power_nopartial'),
-    ('bb_d_strict',        'bb',   4,               'strict_partial'),
+    ('ref_a1_strict',      'glft', 'a1_single_12s', 'strict_partial'),
+    ('bb_b_raw_strict',    'bb',   2,               'strict_partial'),
+    ('r1_bb_skew',         'bb',   5,               'power_nopartial'),
+    ('r1_bb_skew_strict',  'bb',   5,               'strict_partial'),
+    ('r2_ou_glft',         'ou',   (0.65, 0.90),    'power_nopartial'),
+    ('r2_ou_glft_strict',  'ou',   (0.65, 0.90),    'strict_partial'),
+    ('r2_ou_half_strict',  'ou',   (0.70, 0.55),    'strict_partial'),
 )
 
 
@@ -78,39 +81,6 @@ def fetch_prev_day_1m_klines(usdt_sym, target_day, day_start_ns):
                 empty = np.zeros(0, np.float64)
                 return empty, empty, empty
             time.sleep(2 * (attempt + 1))
-
-
-def fetch_real_funding_rates(symbol, day):
-    d0 = datetime.strptime(day, '%Y-%m-%d').replace(tzinfo=timezone.utc)
-    start_ms = int(d0.timestamp()) * 1000
-    end_ms = start_ms + 86_400_000
-    url = f'https://fapi.binance.com/fapi/v1/fundingRate?symbol={symbol}&startTime={start_ms}&endTime={end_ms}&limit=20'
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        out = {}
-        for row in data:
-            ft_ms = int(row['fundingTime'])
-            hr = int(round((ft_ms - start_ms) / 3_600_000))
-            if 0 <= hr <= 24:
-                out[hr] = float(row['fundingRate'])
-        return out, True
-    except Exception:
-        return {}, False
-
-
-def compute_funding_pnl(hour_snaps, rates_by_hr):
-    if not rates_by_hr or not hour_snaps:
-        return 0.0
-    pnl = 0.0
-    for hr, rate in rates_by_hr.items():
-        if hr < len(hour_snaps) and hour_snaps[hr] is not None:
-            pos_c = float(hour_snaps[hr][0])
-            px_c = float(hour_snaps[hr][2])
-            if math.isfinite(pos_c) and math.isfinite(px_c):
-                pnl += -pos_c * px_c * rate
-    return pnl
 
 
 def _summarize_bb(name, res, order_qty, eq_tot, eq_utc_1m, hour_snaps, diag):
@@ -191,7 +161,7 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
     end_us = start_us + int(hours * 3600) * 1_000_000
 
     report = {
-        'status': 'started', 'task': 'bollinger_mm_v1',
+        'status': 'started', 'task': 'bollinger_mm_v2',
         'symbol': symbol, 'usdt_symbol': usdt_sym, 'day': day, 'hours': hours,
         'variants': {},
     }
@@ -246,11 +216,10 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
         report['spec'] = {
             'tick_c': tick_c, 'lot_c': lot_c, 'tick_u': tick_u, 'lot_u': lot_u,
             'common_lot': common_lot, 'order_qty': order_qty,
-            'init_mid': round(init_mid, 8),
-            'order_usdc_init': round(order_qty * init_mid, 2),
-            'max_units': MAX_UNITS,
-            'day_ret_pct': round(day_ret_pct, 2), 'day_amp_pct': round(day_amp_pct, 2),
-            'seed_bars': int(len(seed_cl)), 'usdt_dropped_stale_bbo': dropped_stale_u,
+            'init_mid': round(init_mid, 8), 'order_usdc_init': round(order_qty * init_mid, 2),
+            'max_units': MAX_UNITS, 'day_ret_pct': round(day_ret_pct, 2),
+            'day_amp_pct': round(day_amp_pct, 2), 'seed_bars': int(len(seed_cl)),
+            'usdt_dropped_stale_bbo': dropped_stale_u,
         }
         print('SPEC', json.dumps(report['spec']), flush=True)
 
@@ -295,27 +264,32 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
                     eq_u = np.full(max_steps, np.nan)
                     pos_u = np.full(max_steps, np.nan)
                     diag_arr = np.zeros(len(GLFT_DIAG_NAMES), np.int64)
-                    is_a3 = (cfg == 'a3_asym_12s')
                     res = run_portfolio_glft(
                         hbt, max_steps, day_start_ns, tick_c, tick_u, common_lot, order_qty, MAX_UNITS,
                         grid, basis, bsigma,
                         True, 0.5, 0.01, 3.0, 2.5, 3.5,
                         0.30, 0.55, 0.50, 2, 3, int(12.0 * 1e9),
-                        2 if is_a3 else 1, 1.50, True,
-                        1 if is_a3 else 0, 0.45, 0.25, int(3.0 * 1e9),
-                        2.0 if is_a3 else 0.0, 1.40 if is_a3 else 1.0,
-                        0, 1.5, 1.0, 0.0, 0.0, 6.0,
-                        0, 99.0, 0.0, 99.0,
+                        1, 1.50, True, 0, 0.45, 0.25, int(3.0 * 1e9), 0.0, 1.0,
+                        0, 1.5, 1.0, 0.0, 0.0, 6.0, 0, 99.0, 0.0, 99.0,
                         mid_arr, eq_tot, eq_c, eq_u, pos_c, pos_u, eq_utc_1m, hour_snaps, diag_arr,
                     )
                     v = _summarize_glft(name, res, order_qty, eq_tot, eq_utc_1m, hour_snaps, diag_arr)
-                else:
+                elif engine == 'bb':
                     diag_arr = np.zeros(len(BB_DIAG_NAMES), np.int64)
                     res = run_bollinger_mm(
-                        hbt, max_steps, day_start_ns, tick_c, tick_u, order_qty, MAX_UNITS,
-                        grid, basis, bsigma,
-                        seed_cl, seed_hi, seed_lo,
+                        hbt, max_steps, day_start_ns, tick_c, tick_u, lot_c, order_qty, MAX_UNITS,
+                        grid, basis, bsigma, seed_cl, seed_hi, seed_lo,
                         int(cfg), 1.75, 8.0, MIN_LIFE_DEFAULT_NS,
+                        mid_arr, eq_tot, pos_c, eq_utc_1m, hour_snaps, diag_arr,
+                    )
+                    v = _summarize_bb(name, res, order_qty, eq_tot, eq_utc_1m, hour_snaps, diag_arr)
+                else:
+                    alpha_ou, bb_scale = cfg
+                    diag_arr = np.zeros(len(BB_DIAG_NAMES), np.int64)
+                    res = run_ou_glft(
+                        hbt, max_steps, day_start_ns, tick_c, tick_u, lot_c, order_qty, MAX_UNITS,
+                        grid, basis, bsigma, seed_cl, seed_hi, seed_lo,
+                        0.015, float(alpha_ou), float(bb_scale), 1.75, 8.0, MIN_LIFE_DEFAULT_NS,
                         mid_arr, eq_tot, pos_c, eq_utc_1m, hour_snaps, diag_arr,
                     )
                     v = _summarize_bb(name, res, order_qty, eq_tot, eq_utc_1m, hour_snaps, diag_arr)
@@ -324,7 +298,8 @@ def run_symbol_day(symbol, day, hours, work_dir, out_path):
                 print(
                     f'ARM {name:20s} | net={v["pnl_tot"]:+6.2f} bp={v["w_bp_on_usdc_turn"] or 0:+5.2f} '
                     f'fc={v["usdc_fills"]:4d} trips={v["win_trips"]}/{v["total_trips"]} '
-                    f'cxl={v["usdc_cxl_fill"] or 0:4.1f} dd={v["max_dd"]:4.2f} fee={v["usdc_fee"]:.4f} {v["runtime_s"]:.1f}s',
+                    f'cxl={v["usdc_cxl_fill"] or 0:4.1f} dd={v["max_dd"]:4.2f} endP={v["end_pos_c_u"]:+4.1f}u '
+                    f'fee={v["usdc_fee"]:.4f} {v["runtime_s"]:.1f}s',
                     flush=True,
                 )
             except Exception as aexc:
@@ -351,91 +326,95 @@ def aggregate_reports(root_dir, out_json):
     for p in sorted(Path(root_dir).rglob('*.json')):
         try:
             d = json.loads(p.read_text(encoding='utf-8'))
-            if d.get('task') == 'bollinger_mm_v1' and d.get('status') == 'complete':
+            if d.get('task') == 'bollinger_mm_v2' and d.get('status') == 'complete':
                 rows.append(d)
         except Exception:
             continue
 
     rows.sort(key=lambda r: (r['symbol'], r['day']))
-    funding_cache = {}
-    funding_ok_days = 0
-    for r in rows:
-        key = (r['symbol'], r['day'])
-        if key not in funding_cache:
-            rates, ok = fetch_real_funding_rates(r['symbol'], r['day'])
-            funding_cache[key] = rates
-            if ok:
-                funding_ok_days += 1
-
     arm_names = [a[0] for a in ARMS]
-    summary = {'count': len(rows), 'funding_fetched_days': funding_ok_days, 'arms': {}, 'days': []}
+    by_day = {}
+    by_sym = {}
+    for r in rows:
+        by_day.setdefault(r['day'], []).append(r)
+        by_sym.setdefault(r['symbol'], []).append(r)
+
+    summary = {'count': len(rows), 'arms': {}, 'by_symbol': {}, 'by_day': {}}
     lines = [
-        f'# ETHFIUSDC Bollinger Half-Channel vs GLFT Baseline ({len(rows)} days, funding_fetched={funding_ok_days}/{len(rows)})\n',
-        '| Arm | Trade PnL | Funding | **Net PnL ($)** | Net bp | Day Win | Trip Win | Fills | Max DD ($) | cxl/fill | Fee ($) |',
+        f'# Multi-Coin Route 1 vs Route 2 (OU-GLFT) + strict_partial Audit ({len(rows)} coin-days)\n',
+        '| Arm | Total Net ($) | Net bp | Coin-Day Win | Port-Day Win | Trip Win | Fills | Max Coin DD | **5-Coin Port DD** | cxl/fill | Fee ($) |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
 
     for arm in arm_names:
-        trade_tot = fund_tot = tvc = cxl_sum = fee_tot = max_dd = 0.0
-        fc = d_wins = d_cnt = trips_tot = trips_win = 0
+        tot = tvc = cxl_w = fee = max_s_dd = 0.0
+        fc = cw = cc = tt = tw = 0
         for r in rows:
             v = r.get('variants', {}).get(arm)
             if not v or v.get('status') != 'ok':
                 continue
-            fp = compute_funding_pnl(v.get('hour_snaps'), funding_cache.get((r['symbol'], r['day']), {}))
-            net_d = v['pnl_tot'] + fp
-            trade_tot += v['pnl_tot']
-            fund_tot += fp
+            tot += v['pnl_tot']
             tvc += v['usdc_turn']
             fc += v['usdc_fills']
-            fee_tot += v['usdc_fee']
-            cxl_sum += (v['usdc_cxl_fill'] or 0.0) * v['usdc_fills']
-            if net_d > 0:
-                d_wins += 1
-            d_cnt += 1
-            if v['max_dd'] > max_dd:
-                max_dd = v['max_dd']
-            trips_tot += int(v.get('total_trips', 0))
-            trips_win += int(v.get('win_trips', 0))
+            fee += v['usdc_fee']
+            cxl_w += (v['usdc_cxl_fill'] or 0.0) * v['usdc_fills']
+            if v['pnl_tot'] > 0:
+                cw += 1
+            cc += 1
+            max_s_dd = max(max_s_dd, v['max_dd'])
+            tt += int(v.get('total_trips', 0))
+            tw += int(v.get('win_trips', 0))
 
-        net_tot = trade_tot + fund_tot
-        bp = (net_tot / tvc * 1e4) if tvc > 0 else 0.0
-        avg_cxl = cxl_sum / max(fc, 1)
-        trip_str = f'{trips_win}/{trips_tot} ({100.0 * trips_win / trips_tot:.0f}%)' if trips_tot > 0 else '—'
+        p_pnls, p_dds = [], []
+        for day, drows in sorted(by_day.items()):
+            dvs = [r['variants'][arm] for r in drows if arm in r.get('variants', {}) and r['variants'][arm].get('status') == 'ok']
+            if not dvs:
+                continue
+            p_pnls.append(sum(v['pnl_tot'] for v in dvs))
+            peq = np.sum(np.array([v['eq_utc_1m'] for v in dvs], dtype=np.float64), axis=0)
+            p_dds.append(float(np.max(np.maximum.accumulate(peq) - peq)))
+        pw = sum(1 for x in p_pnls if x > 0)
+        max_p_dd = max(p_dds) if p_dds else 0.0
+        bp = (tot / tvc * 1e4) if tvc > 0 else 0.0
+        avg_cxl = cxl_w / max(fc, 1)
+        tstr = f'{tw}/{tt} ({100.0 * tw / tt:.0f}%)' if tt > 0 else '—'
         summary['arms'][arm] = {
-            'trade_pnl': round(trade_tot, 3), 'funding_pnl': round(fund_tot, 3),
-            'net_pnl': round(net_tot, 3), 'bp': round(bp, 3),
-            'day_win': f'{d_wins}/{d_cnt}', 'trip_win': trip_str,
-            'fills': fc, 'max_dd': round(max_dd, 3),
-            'cxl_fill': round(avg_cxl, 1), 'fee': round(fee_tot, 4),
+            'net': round(tot, 3), 'bp': round(bp, 3),
+            'coin_win': f'{cw}/{cc}', 'port_win': f'{pw}/{len(p_pnls)}',
+            'trip_win': tstr, 'fills': fc,
+            'max_coin_dd': round(max_s_dd, 3), 'max_port_dd': round(max_p_dd, 3),
+            'cxl_fill': round(avg_cxl, 1), 'fee': round(fee, 4),
         }
         lines.append(
-            f'| `{arm}` | {trade_tot:+.2f} | {fund_tot:+.3f} | **{net_tot:+.2f}** | {bp:+.2f} | '
-            f'{d_wins}/{d_cnt} | {trip_str} | {fc} | {max_dd:.2f} | {avg_cxl:.1f} | {fee_tot:.3f} |'
+            f'| `{arm}` | {tot:+.2f} | {bp:+.2f} | {cw}/{cc} | {pw}/{len(p_pnls)} | {tstr} | '
+            f'{fc} | {max_s_dd:.2f} | **{max_p_dd:.2f}** | {avg_cxl:.1f} | {fee:.3f} |'
         )
 
-    lines.append('\n## Per-Day Breakdown (Net PnL $)\n')
-    lines.append('| Day | Ret% | Amp% | `ref_a1` | `ref_a3` | `bb_a` | `bb_b` | `bb_c` | `bb_d` | `bb_d_strict` |')
-    lines.append('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
-    for r in rows:
-        sp = r.get('spec', {})
-        rates = funding_cache.get((r['symbol'], r['day']), {})
-        day_obj = {'day': r['day'], 'symbol': r['symbol'], 'ret_pct': sp.get('day_ret_pct'), 'amp_pct': sp.get('day_amp_pct'), 'arms': {}}
-        cells = [r['day'], f"{sp.get('day_ret_pct', 0):+.1f}%", f"{sp.get('day_amp_pct', 0):.1f}%"]
+    lines.append('\n## Per-Coin Breakdown (Sum Net PnL $ across 6 months)\n')
+    lines.append('| Symbol | ' + ' | '.join(f'`{a}`' for a in arm_names) + ' |')
+    lines.append('|---|' + '---:|' * len(arm_names))
+    for sym, srows in sorted(by_sym.items()):
+        cells = [sym]
+        summary['by_symbol'][sym] = {}
         for arm in arm_names:
-            v = r.get('variants', {}).get(arm, {})
-            if v.get('status') == 'ok':
-                fp = compute_funding_pnl(v.get('hour_snaps'), rates)
-                val = v['pnl_tot'] + fp
-                cells.append(f'{val:+.2f}')
-                day_obj['arms'][arm] = {
-                    'net': round(val, 3), 'fills': v['usdc_fills'],
-                    'dd': round(v['max_dd'], 3), 'trips': f"{v.get('win_trips', 0)}/{v.get('total_trips', 0)}",
-                    'diag': v.get('diag', {}),
-                }
-            else:
-                cells.append('ERR')
-        summary['days'].append(day_obj)
+            vs = [r['variants'][arm] for r in srows if arm in r.get('variants', {}) and r['variants'][arm].get('status') == 'ok']
+            val = sum(v['pnl_tot'] for v in vs)
+            dd = max((v['max_dd'] for v in vs), default=0.0)
+            summary['by_symbol'][sym][arm] = {'net': round(val, 3), 'max_dd': round(dd, 3), 'n': len(vs)}
+            cells.append(f'{val:+.2f} (dd {dd:.2f})')
+        lines.append('| ' + ' | '.join(cells) + ' |')
+
+    lines.append('\n## Per-Day 5-Coin Portfolio Breakdown (Net PnL $)\n')
+    lines.append('| Day | ' + ' | '.join(f'`{a}`' for a in arm_names) + ' |')
+    lines.append('|---|' + '---:|' * len(arm_names))
+    for day, drows in sorted(by_day.items()):
+        cells = [day]
+        summary['by_day'][day] = {}
+        for arm in arm_names:
+            vs = [r['variants'][arm] for r in drows if arm in r.get('variants', {}) and r['variants'][arm].get('status') == 'ok']
+            val = sum(v['pnl_tot'] for v in vs)
+            summary['by_day'][day][arm] = round(val, 3)
+            cells.append(f'{val:+.2f}')
         lines.append('| ' + ' | '.join(cells) + ' |')
 
     out_json.write_text(json.dumps(summary, indent=2), encoding='utf-8')

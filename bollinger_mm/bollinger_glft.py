@@ -1,4 +1,4 @@
-"""Bollinger Half-Channel & 15m Regime-Switching 0%-Fee USDC Replay Engine."""
+"""Bollinger Half-Channel & Route 1 (Piecewise-Skew + 3-Stage Escape) Replay Engine."""
 import math
 import numpy as np
 from numba import njit
@@ -14,13 +14,39 @@ from bb_signals import (
     should_cancel_bb_order,
 )
 
+SUBMIT_COOLDOWN_NS = 50_000_000      # 50ms per-side cooldown prevents 1ms GTX reject storms
+STOP_FREEZE_NS = 600_000_000_000     # 10m cooldown after hard breakout stop
+
+
+@njit(cache=False)
+def _round_lot(qty, lot):
+    n = int(math.floor(qty / lot + 0.5))
+    if n < 1:
+        n = 1
+    return n * lot
+
+
+@njit(cache=False)
+def piecewise_tp_mult(u):
+    """Route 1 piecewise inventory skew: full TP on light size, progressive unload on heavy size."""
+    if u <= 1.2:
+        return 0.85
+    if u <= 2.2:
+        return 0.55
+    if u <= 3.2:
+        return 0.25
+    if u <= 4.2:
+        return 0.05
+    return -0.15
+
 
 @njit(cache=False)
 def compute_bollinger_quotes(
     mode, reg, q_units, max_units, avg_entry_tick,
     mid_band_tick, band_half_ticks, inst_fair_tick,
     bb_c, ba_c, px_per_bp,
-    stale_scratch, adverse_scratch, sr_block_long, sr_block_short,
+    stale_scratch, adverse_scratch, breakeven_escape,
+    sr_block_long, sr_block_short, freeze_open,
     tick_c, cur_basis, sup_px, sup_touches, sup_active, res_px, res_touches, res_active,
 ):
     upper_t = mid_band_tick + band_half_ticks
@@ -35,17 +61,22 @@ def compute_bollinger_quotes(
     if min_tp_above_entry < 2.0:
         min_tp_above_entry = 2.0
 
-    allow_open_l = True
-    allow_open_s = True
+    allow_open_l = not freeze_open
+    allow_open_s = not freeze_open
     use_half_grid_l = False
     use_half_grid_s = False
 
-    if mode == 2:
+    if mode == 2 or mode == 5:
         if inst_fair_tick >= mid_band_tick:
             use_half_grid_l = True
         else:
             use_half_grid_s = True
-    elif mode >= 3:
+        if mode == 5:
+            if reg == -3 or sr_block_long:
+                allow_open_l = False
+            if reg == 3 or sr_block_short:
+                allow_open_s = False
+    elif mode == 3 or mode == 4:
         if reg == 3 or reg == -3:
             allow_open_l = False
             allow_open_s = False
@@ -63,10 +94,10 @@ def compute_bollinger_quotes(
             if sr_block_short:
                 allow_open_s = False
 
-    is_closing_b = q_units < -1e-9
-    is_closing_a = q_units > 1e-9
-    allow_b = is_closing_b or (allow_open_l and q_units < max_units - 1e-9)
-    allow_a = is_closing_a or (allow_open_s and -q_units < max_units - 1e-9)
+    is_closing_b = q_units < -0.05
+    is_closing_a = q_units > 0.05
+    allow_b = is_closing_b or (allow_open_l and q_units < max_units - 0.05)
+    allow_a = is_closing_a or (allow_open_s and -q_units < max_units - 0.05)
 
     raw_b = lower_t
     raw_a = upper_t
@@ -78,11 +109,20 @@ def compute_bollinger_quotes(
         u = -q_units
         if adverse_scratch:
             raw_b = float(ba_c - 1) if (ba_c - bb_c) >= 2 else float(bb_c)
+        elif breakeven_escape:
+            raw_b = avg_entry_tick - 3.0
         elif stale_scratch:
             raw_b = avg_entry_tick - 2.0
-        elif mode == 2 or (mode >= 3 and reg == -1):
+        elif mode == 5:
+            tm = piecewise_tp_mult(u)
+            t_tp = avg_entry_tick - tm * band_half_ticks
+            if u <= 1.2:
+                raw_b = mid_band_tick if mid_band_tick < t_tp else t_tp
+            else:
+                raw_b = t_tp
+        elif mode == 2 or (mode in (3, 4) and reg == -1):
             t_tp = avg_entry_tick - 0.85 * band_half_ticks
-            if mode >= 3 and reg == -1:
+            if mode in (3, 4) and reg == -1:
                 raw_b = lower_t if lower_t < t_tp else t_tp
             else:
                 raw_b = mid_band_tick if mid_band_tick < t_tp else t_tp
@@ -91,17 +131,17 @@ def compute_bollinger_quotes(
             tp_floor = avg_entry_tick - min_tp_above_entry
             raw_b = tp_mid if tp_mid < tp_floor else tp_floor
     elif allow_b:
-        if q_units <= 1e-9:
+        if q_units <= 0.05:
             if use_half_grid_l:
                 raw_b = mid_band_tick
                 mid_open_b = True
             else:
                 raw_b = lower_t
         else:
-            if (mode == 2 or (mode >= 3 and reg == 1)) and q_units < 1.5 and avg_entry_tick > mid_band_tick - 0.4 * band_half_ticks:
+            if (mode in (2, 5) or (mode in (3, 4) and reg == 1)) and q_units < 1.5 and avg_entry_tick > mid_band_tick - 0.4 * band_half_ticks:
                 raw_b = lower_t
             else:
-                step_q = (q_units - 1.0) if (mode == 2 and q_units >= 1.5) else q_units
+                step_q = (q_units - 1.0) if (mode in (2, 5) and q_units >= 1.5) else q_units
                 raw_b = lower_t - 0.75 * band_half_ticks * step_q
         if mode == 4 and not mid_open_b:
             nb_px, n1 = apply_sr_nudge(
@@ -116,11 +156,20 @@ def compute_bollinger_quotes(
         u = q_units
         if adverse_scratch:
             raw_a = float(bb_c + 1) if (ba_c - bb_c) >= 2 else float(ba_c)
+        elif breakeven_escape:
+            raw_a = avg_entry_tick + 3.0
         elif stale_scratch:
             raw_a = avg_entry_tick + 2.0
-        elif mode == 2 or (mode >= 3 and reg == 1):
+        elif mode == 5:
+            tm = piecewise_tp_mult(u)
+            t_tp = avg_entry_tick + tm * band_half_ticks
+            if u <= 1.2:
+                raw_a = mid_band_tick if mid_band_tick > t_tp else t_tp
+            else:
+                raw_a = t_tp
+        elif mode == 2 or (mode in (3, 4) and reg == 1):
             t_tp = avg_entry_tick + 0.85 * band_half_ticks
-            if mode >= 3 and reg == 1:
+            if mode in (3, 4) and reg == 1:
                 raw_a = upper_t if upper_t > t_tp else t_tp
             else:
                 raw_a = mid_band_tick if mid_band_tick > t_tp else t_tp
@@ -129,7 +178,7 @@ def compute_bollinger_quotes(
             tp_floor = avg_entry_tick + min_tp_above_entry
             raw_a = tp_mid if tp_mid > tp_floor else tp_floor
     elif allow_a:
-        if q_units >= -1e-9:
+        if q_units >= -0.05:
             if use_half_grid_s:
                 raw_a = mid_band_tick
                 mid_open_a = True
@@ -137,10 +186,10 @@ def compute_bollinger_quotes(
                 raw_a = upper_t
         else:
             u = -q_units
-            if (mode == 2 or (mode >= 3 and reg == -1)) and u < 1.5 and avg_entry_tick < mid_band_tick + 0.4 * band_half_ticks:
+            if (mode in (2, 5) or (mode in (3, 4) and reg == -1)) and u < 1.5 and avg_entry_tick < mid_band_tick + 0.4 * band_half_ticks:
                 raw_a = upper_t
             else:
-                step_q = (u - 1.0) if (mode == 2 and u >= 1.5) else u
+                step_q = (u - 1.0) if (mode in (2, 5) and u >= 1.5) else u
                 raw_a = upper_t + 0.75 * band_half_ticks * step_q
         if mode == 4 and not mid_open_a:
             na_px, n2 = apply_sr_nudge(
@@ -156,7 +205,7 @@ def compute_bollinger_quotes(
             cap_b = inst_fair_tick - min_open_edge
             if raw_b > cap_b:
                 raw_b = cap_b
-        elif not adverse_scratch:
+        elif not adverse_scratch and not (mode == 5 and -q_units > 4.2):
             cap_b = inst_fair_tick - min_close_edge
             if raw_b > cap_b:
                 raw_b = cap_b
@@ -166,7 +215,7 @@ def compute_bollinger_quotes(
             flr_a = inst_fair_tick + min_open_edge
             if raw_a < flr_a:
                 raw_a = flr_a
-        elif not adverse_scratch:
+        elif not adverse_scratch and not (mode == 5 and q_units > 4.2):
             flr_a = inst_fair_tick + min_close_edge
             if raw_a < flr_a:
                 raw_a = flr_a
@@ -206,7 +255,7 @@ def _lookup_age(oids, times, oid, now, default_age):
 
 @njit(cache=False)
 def run_bollinger_mm(
-    hbt, max_steps, day_start_ns, tick_c, tick_u, order_qty, max_units,
+    hbt, max_steps, day_start_ns, tick_c, tick_u, lot_c, order_qty, max_units,
     grid_ns, basis, bsigma,
     seed_1m_close, seed_1m_high, seed_1m_low,
     mode, k_bb, min_band_bp, min_life_ns,
@@ -220,6 +269,7 @@ def run_bollinger_mm(
     n_sample = 0
     n_grid = grid_ns.shape[0]
     gp = -1
+    dust = 0.5 * lot_c
 
     bb1_ring = np.zeros(BB1_WIN, np.float64)
     bb15_ring = np.zeros(BB15_WIN, np.float64)
@@ -254,6 +304,7 @@ def run_bollinger_mm(
     cur_15m_mins = 0
     sr_break_down_until = t0 - 1
     sr_break_up_until = t0 - 1
+    stop_freeze_until = t0 - 1
     prev_mid_c = np.nan
     prev_mid_u_px = np.nan
     prev_bb_c = prev_ba_c = prev_bb_u = prev_ba_u = -1
@@ -261,6 +312,8 @@ def run_bollinger_mm(
     pos_open_ns = t0
     just_filled = last_open_was_mid_b = last_open_was_mid_a = False
     last_stop_ns = t0 - STOP_COOLDOWN_NS
+    last_sub_b_ns = t0 - SUBMIT_COOLDOWN_NS
+    last_sub_a_ns = t0 - SUBMIT_COOLDOWN_NS
 
     oid = 1
     c_oids = np.full(TRACK_SLOTS, -1, np.int64)
@@ -368,7 +421,7 @@ def run_bollinger_mm(
             fill_px = (-d_bal / d_pos) if abs(d_pos) > 1e-12 else (prev_mid_c * tick_c)
             fill_tick = fill_px / tick_c
             cur_eq_est = stc_now.balance + stc_now.position * fill_px - stc_now.fee
-            if abs(prev_stc_pos) <= 1e-9:
+            if abs(prev_stc_pos) < dust:
                 avg_entry_tick = fill_tick
                 pos_open_ns = now
                 trip_start_eq = prev_stc_bal - stc_now.fee
@@ -376,14 +429,14 @@ def run_bollinger_mm(
                     diag[9] += 1
                 else:
                     diag[8] += 1
-            elif prev_stc_pos * stc_now.position > 0.0:
+            elif prev_stc_pos * stc_now.position > 0.0 and abs(stc_now.position) >= dust:
                 if abs(stc_now.position) > abs(prev_stc_pos):
                     avg_entry_tick = (abs(prev_stc_pos) * avg_entry_tick + abs(d_pos) * fill_tick) / abs(stc_now.position)
             else:
                 diag[6] += 1
                 if cur_eq_est > trip_start_eq + 1e-12:
                     diag[7] += 1
-                if abs(stc_now.position) > 1e-9:
+                if abs(stc_now.position) >= dust:
                     avg_entry_tick = fill_tick
                     pos_open_ns = now
                     trip_start_eq = cur_eq_est
@@ -408,12 +461,16 @@ def run_bollinger_mm(
             continue
 
         bbo_changed = (bb_c != prev_bb_c or ba_c != prev_ba_c or bb_u != prev_bb_u or ba_u != prev_ba_u)
-        if status == 2 and not sample_event and not bbo_changed and not just_filled:
+        if not sample_event and not bbo_changed and not just_filled:
+            if status == 3:
+                hbt.clear_inactive_orders(0)
             continue
         prev_bb_c, prev_ba_c, prev_bb_u, prev_ba_u = bb_c, ba_c, bb_u, ba_u
         hbt.clear_inactive_orders(0)
 
         pos_c = hbt.position(0)
+        if abs(pos_c) < dust:
+            pos_c = 0.0
         if abs(pos_c) > max_abs_c:
             max_abs_c = abs(pos_c)
 
@@ -458,21 +515,35 @@ def run_bollinger_mm(
         q_units = pos_c / order_qty
         sr_block_l = (now < sr_break_down_until)
         sr_block_s = (now < sr_break_up_until)
-        stale_scratch = adverse_scratch = trigger_hard_stop = False
+        freeze_open = (now < stop_freeze_until)
+        stale_scratch = adverse_scratch = breakeven_escape = trigger_hard_stop = False
 
-        if mode == 4 and abs(q_units) > 1e-9 and avg_entry_tick > 0.0:
-            if now - pos_open_ns > STALE_HOLD_NS:
-                stale_scratch = True
-                if sample_event:
-                    diag[10] += 1
-            unrl_bp = ((inst_fair_tick - avg_entry_tick) if q_units > 0.0 else (avg_entry_tick - inst_fair_tick)) / px_per_bp
-            adverse_cond = (q_units > 0.0 and (reg == -3 or sr_block_l)) or (q_units < 0.0 and (reg == 3 or sr_block_s))
-            if adverse_cond and unrl_bp <= -45.0:
-                adverse_scratch = True
-                if sample_event:
-                    diag[11] += 1
-            if adverse_cond and unrl_bp <= -75.0 and (now - last_stop_ns >= STOP_COOLDOWN_NS):
-                trigger_hard_stop = True
+        if abs(pos_c) >= dust and avg_entry_tick > 0.0:
+            unrl_bp = ((inst_fair_tick - avg_entry_tick) if pos_c > 0.0 else (avg_entry_tick - inst_fair_tick)) / px_per_bp
+            adverse_cond = (pos_c > 0.0 and (reg == -3 or sr_block_l)) or (pos_c < 0.0 and (reg == 3 or sr_block_s))
+            if mode == 4:
+                if now - pos_open_ns > STALE_HOLD_NS:
+                    stale_scratch = True
+                    if sample_event:
+                        diag[10] += 1
+                if adverse_cond and unrl_bp <= -45.0:
+                    adverse_scratch = True
+                    if sample_event:
+                        diag[11] += 1
+                if adverse_cond and unrl_bp <= -75.0 and (now - last_stop_ns >= STOP_COOLDOWN_NS):
+                    trigger_hard_stop = True
+            elif mode == 5:
+                if adverse_cond:
+                    if unrl_bp > -50.0:
+                        breakeven_escape = True
+                    elif unrl_bp > -85.0:
+                        adverse_scratch = True
+                        if sample_event:
+                            diag[11] += 1
+                    elif now - last_stop_ns >= STOP_COOLDOWN_NS:
+                        trigger_hard_stop = True
+                if unrl_bp <= -140.0 and (now - last_stop_ns >= STOP_COOLDOWN_NS):
+                    trigger_hard_stop = True
 
         if trigger_hard_stop:
             c_vals = hbt.orders(0).values()
@@ -481,13 +552,17 @@ def run_bollinger_mm(
                 if co.cancellable:
                     hbt.cancel(0, co.order_id, False)
                     diag[4] += 1
-            stop_qty = abs(pos_c)
-            if q_units > 0.0:
+            stop_qty = _round_lot(abs(pos_c), lot_c)
+            if pos_c > 0.0:
                 hbt.submit_sell_order(0, oid, (bb_c - 20 if bb_c > 21 else 1) * tick_c, stop_qty, GTC, LIMIT, False)
+                last_sub_a_ns = now
             else:
                 hbt.submit_buy_order(0, oid, (ba_c + 20) * tick_c, stop_qty, GTC, LIMIT, False)
+                last_sub_b_ns = now
             oid += 1
             last_stop_ns = now
+            if mode == 5:
+                stop_freeze_until = now + STOP_FREEZE_NS
             diag[12] += 1
             diag[2] += 1
             just_filled = False
@@ -498,7 +573,8 @@ def run_bollinger_mm(
             mode, reg, q_units, max_units, avg_entry_tick,
             mid_band_tick, band_half_ticks, inst_fair_tick,
             bb_c, ba_c, px_per_bp,
-            stale_scratch, adverse_scratch, sr_block_l, sr_block_s,
+            stale_scratch, adverse_scratch, breakeven_escape,
+            sr_block_l, sr_block_s, freeze_open,
             tick_c, cur_basis, sup_px, sup_touches, sup_active, res_px, res_touches, res_active,
         )
         if did_nudge and sample_event:
@@ -509,13 +585,13 @@ def run_bollinger_mm(
         min_open_edge = 3.5 * px_per_bp
         if min_open_edge < 2.0:
             min_open_edge = 2.0
-        eff_min_life = 0 if (just_filled or adverse_scratch) else min_life_ns
+        eff_min_life = 0 if (just_filled or adverse_scratch or breakeven_escape) else min_life_ns
         just_filled = False
 
         b_open = a_open = 0
         b_kept = a_kept = False
-        is_open_b = q_units >= -1e-9
-        is_open_a = q_units <= 1e-9
+        is_open_b = pos_c >= -dust
+        is_open_a = pos_c <= dust
 
         c_vals = hbt.orders(0).values()
         while c_vals.has_next():
@@ -565,17 +641,21 @@ def run_bollinger_mm(
                     a_kept = True
                     diag[5] += 1
 
-        if allow_b and b_open == 0:
-            qty_b = abs(pos_c) if (q_units < -1e-9 and abs(pos_c) < order_qty) else order_qty
+        if allow_b and b_open == 0 and (now - last_sub_b_ns >= SUBMIT_COOLDOWN_NS):
+            raw_qb = abs(pos_c) if (pos_c < -dust and abs(pos_c) < order_qty) else order_qty
+            qty_b = _round_lot(raw_qb, lot_c)
             hbt.submit_buy_order(0, oid, want_b * tick_c, qty_b, GTX, LIMIT, False)
             c_slot = _record_sub(c_oids, c_times, c_slot, oid, now)
+            last_sub_b_ns = now
             oid += 1
             diag[2] += 1
 
-        if allow_a and a_open == 0:
-            qty_a = abs(pos_c) if (q_units > 1e-9 and abs(pos_c) < order_qty) else order_qty
+        if allow_a and a_open == 0 and (now - last_sub_a_ns >= SUBMIT_COOLDOWN_NS):
+            raw_qa = abs(pos_c) if (pos_c > dust and abs(pos_c) < order_qty) else order_qty
+            qty_a = _round_lot(raw_qa, lot_c)
             hbt.submit_sell_order(0, oid, want_a * tick_c, qty_a, GTX, LIMIT, False)
             c_slot = _record_sub(c_oids, c_times, c_slot, oid, now)
+            last_sub_a_ns = now
             oid += 1
             diag[2] += 1
 
