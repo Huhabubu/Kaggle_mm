@@ -1,0 +1,89 @@
+name: Multi-Coin L2 Depth-Shape & Micro-Price Prediction Study
+
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Tardis free day (YYYY-MM-DD, 1st of month)"
+        default: "2026-11-01"
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numba numpy pandas scikit-learn
+      - working-directory: lob_alpha
+        run: python test_lob_predict.py
+
+  predict-matrix:
+    needs: unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        base: ["ETH", "ENA", "ETHFI", "TIA", "ARB", "HBAR", "ORDI", "PNUT"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q numba numpy pandas scikit-learn
+      - name: Run causal L2 prediction for ${{ matrix.base }}
+        run: |
+          mkdir -p out
+          python -u lob_alpha/lob_predict.py \
+            --base "${{ matrix.base }}" \
+            --day "${{ github.event.inputs.day || '2026-11-01' }}" \
+            --out "out/${{ matrix.base }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lob-alpha-${{ matrix.base }}
+          path: out/${{ matrix.base }}.json
+          retention-days: 14
+
+  summarize:
+    needs: predict-matrix
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_out
+          pattern: lob-alpha-*
+          merge-multiple: true
+      - name: Print cross-coin comparison table
+        run: |
+          python - <<'PY'
+          import json, glob
+          rows = [json.load(open(f)) for f in sorted(glob.glob("all_out/*.json"))]
+          rows.sort(key=lambda r: r["market_stats"]["med_spread_bp"])
+          print("### Market Stats")
+          for r in rows:
+              m = r["market_stats"]
+              print(f"{r['symbol']:10s} tick={m['tick_bp']:.3f}bp spr={m['med_spread_bp']:.2f}bp usdc={m['usdc_notional_24h']/1e6:.2f}M usdt={m['usdt_notional_24h']/1e6:.1f}M")
+          for h in ("1s", "5s", "30s", "60s", "300s"):
+              print(f"\n### Horizon = {h} (Ridge OOS)")
+              for r in rows:
+                  b = r["signed_results"][h]["BBO_FLOW"]["ridge"]
+                  l = r["signed_results"][h]["L2_SHAPE_VOL"]["ridge"]
+                  c = r["signed_results"][h]["COMBINED"]["ridge"]
+                  pl = r["placebo_combined_5s_60s"].get(h, {}).get("p95_top5_bp", float("nan"))
+                  pls = f"{pl:+.3f}" if pl == pl else "-"
+                  print(
+                      f"{r['symbol']:10s} std={c['target_std_bp']:5.2f} | "
+                      f"BBO r2={b['r2_pct']:5.2f}% top5={b['top5']['mean_bp']:+.3f}({b['top5']['hit_moved']*100:4.1f}%) | "
+                      f"L2 r2={l['r2_pct']:5.2f}% top5={l['top5']['mean_bp']:+.3f}({l['top5']['hit_moved']*100:4.1f}%) | "
+                      f"ALL r2={c['r2_pct']:5.2f}% top5={c['top5']['mean_bp']:+.3f}({c['top5']['hit_moved']*100:4.1f}%) "
+                      f"top1={c['top1']['mean_bp']:+.3f}({c['top1']['hit_moved']*100:4.1f}%) | pl95={pls}"
+                  )
+          PY
