@@ -13,7 +13,12 @@ from numba import njit
 try:
     from hftbacktest import (
         BUY, BUY_EVENT, GTX, LIMIT, SELL,
-        BacktestAsset, HashMapMarketDepthBacktest,
+        BacktestAsset, HashMapMarketDepthBacktest, Recorder,
+    )
+    from hftbacktest.stats import LinearAssetRecord
+    from hftbacktest.stats.metrics import (
+        SR, Sortino, Ret, MaxDrawdown, DailyNumberOfTrades,
+        DailyTradingValue, ReturnOverMDD, ReturnOverTrade, MaxPositionValue,
     )
     HAS_HBT = True
 except ImportError:  # Allows importing/testing pure math even without hftbacktest installed
@@ -148,6 +153,8 @@ def run_asymmetric_glft_hbt(
     min_count=10,
     allow_inside=True,
     min_half_ticks=1.0,
+    recorder=None,
+    record_every=100,          # record state every 10s (100 * 100ms) when recorder is provided
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
@@ -205,6 +212,8 @@ def run_asymmetric_glft_hbt(
         a_i, a_n = push_depth(ask_ring, a_i, a_n, ask_cnt, a_bin)
         p_i, p_n = push_depth(pool_ring, p_i, p_n, pool_cnt, p_bin)
         step += 1
+        if recorder is not None and record_every > 0 and step % record_every == 0:
+            recorder.record(hbt)
 
         if step < window_steps:
             continue
@@ -278,6 +287,8 @@ def run_asymmetric_glft_hbt(
             oid += 1
             n_submits += 1
 
+    if recorder is not None:
+        recorder.record(hbt)
     st = hbt.state_values(0)
     end_d = hbt.depth(0)
     end_mid = 0.5 * (end_d.best_bid_tick + end_d.best_ask_tick) * tick_size
@@ -290,36 +301,68 @@ def run_backtest_from_npz(
     tick_size,
     lot_size,
     order_qty,
-    gamma=0.01,
+    gamma=0.0015,
     max_units=8.0,
     grid_ticks=2.0,
     maker_fee=0.0,
     taker_fee=0.0005,
     latency_ns=1_000_000,
     allow_inside=True,
+    last_trades_capacity=10_000,
+    record_every=100,
+    recorder_capacity=50_000,
+    resample="5m",
+    trading_days_per_year=365,
 ):
-    """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
+    """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files.
+
+    Returns a dict with scalar summary metrics plus `record` (raw Recorder array) and
+    `stats` (`LinearAssetRecord` Stats object supporting `.summary()` and `.plot()`).
+    """
     if not HAS_HBT:
         raise RuntimeError("hftbacktest==2.4.4 is required to run run_backtest_from_npz")
     asset = (
         BacktestAsset()
         .data(list(npz_paths) if isinstance(npz_paths, (list, tuple)) else [npz_paths])
         .linear_asset(1.0)
-        .constant_latency(latency_ns, latency_ns)
+        .constant_order_latency(latency_ns, latency_ns)
         .risk_adverse_queue_model()
         .no_partial_fill_exchange()
         .trading_value_fee_model(maker_fee, taker_fee)
         .tick_size(tick_size)
         .lot_size(lot_size)
+        .last_trades_capacity(last_trades_capacity)
     )
     hbt = HashMapMarketDepthBacktest([asset])
+    recorder = Recorder(1, recorder_capacity) if record_every > 0 else None
     res = run_asymmetric_glft_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty, gamma=gamma,
         max_units=max_units, grid_ticks=grid_ticks, allow_inside=allow_inside,
+        recorder=recorder.recorder if recorder is not None else None,
+        record_every=record_every,
     )
     hbt.close()
     keys = ("equity", "position", "trading_value", "fee", "num_trades", "max_abs_pos", "submits", "cancels")
-    return dict(zip(keys, res))
+    out = dict(zip(keys, res))
+    if recorder is not None:
+        rec = recorder.get(0)
+        metrics = [
+            SR(trading_days_per_year=trading_days_per_year),
+            Sortino(trading_days_per_year=trading_days_per_year),
+            Ret(),
+            MaxDrawdown(),
+            DailyNumberOfTrades(),
+            DailyTradingValue(),
+            ReturnOverMDD(),
+            ReturnOverTrade(),
+            MaxPositionValue(),
+        ]
+        lar = LinearAssetRecord(rec)
+        if resample:
+            lar = lar.resample(resample)
+        out["record"] = rec
+        out["stats"] = lar.stats(metrics)
+    return out
 
 
 if __name__ == "__main__":
