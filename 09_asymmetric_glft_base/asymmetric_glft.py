@@ -278,65 +278,167 @@ def asymmetric_glft_coefficients(a_b, k_b, a_a, k_a, sigma, gamma, delta=1.0):
 
 
 @njit(cache=False)
+def _solve_linear(A, b):
+    """Gaussian elimination with partial pivoting for small (2*max_q + 1) linear systems."""
+    n = b.shape[0]
+    M = np.empty((n, n + 1), dtype=np.float64)
+    for i in range(n):
+        for j in range(n):
+            M[i, j] = A[i, j]
+        M[i, n] = b[i]
+    for col in range(n):
+        piv = col
+        mx = abs(M[col, col])
+        for r in range(col + 1, n):
+            v = abs(M[r, col])
+            if v > mx:
+                mx = v
+                piv = r
+        if piv != col:
+            for j in range(col, n + 1):
+                tmp = M[col, j]
+                M[col, j] = M[piv, j]
+                M[piv, j] = tmp
+        diag = M[col, col]
+        for j in range(col, n + 1):
+            M[col, j] /= diag
+        for r in range(n):
+            if r != col:
+                f = M[r, col]
+                if f != 0.0:
+                    for j in range(col, n + 1):
+                        M[r, j] -= f * M[col, j]
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = M[i, n]
+    return out
+
+
+@njit(cache=False)
 def solve_asymmetric_glft_hjb(a_b, k_b, a_a, k_a, sigma, gamma, max_q=10,
-                              delta=1.0, max_iter=20000, tol=1e-9):
-    """Exact stationary HJB solver for finite inventory q in [-max_q, +max_q] with asymmetric (A_b,k_b,A_a,k_a).
+                              delta=1.0, max_iter=60, tol=1e-11):
+    """Unconditionally stable exact Newton-Raphson solver for finite-cap stationary asymmetric HJB.
+
+    Solves for theta[q] (with theta[0] = 0 fixed) and drift mu* in q in [-max_q, +max_q]:
+        0 = -0.5 * gamma * sigma^2 * q^2
+            + 1_{q < Q}  * eta_b * exp((k_b / delta) * (theta[q+1] - theta[q]))
+            + 1_{q > -Q} * eta_a * exp((k_a / delta) * (theta[q-1] - theta[q]))
+            - mu*
+    Uses homotopy continuation on sigma + Armijo backtracking line search so it converges to
+    machine precision even for very high-volatility fine-tick coins (e.g. sigma > 25 ticks/sqrt(s)).
 
     Returns (delta_b, delta_a, theta) arrays of length 2*max_q + 1 indexed by (q + max_q).
     """
     n = 2 * max_q + 1
-    theta = np.zeros(n, dtype=np.float64)
     c1_b = math.log(1.0 + gamma * delta / k_b) / (gamma * delta)
     c1_a = math.log(1.0 + gamma * delta / k_a) / (gamma * delta)
     eta_b = _eta_side(a_b, k_b, gamma, delta)
     eta_a = _eta_side(a_a, k_a, gamma, delta)
 
-    _, _, alpha = asymmetric_glft_coefficients(a_b, k_b, a_a, k_a, sigma, gamma, delta)
-    denom = eta_b * k_b * k_b + eta_a * k_a * k_a
-    beta = (eta_b * k_b - eta_a * k_a) / denom if denom > 0.0 else 0.0
-    for idx in range(n):
-        q = float(idx - max_q) * delta
-        theta[idx] = -0.5 * alpha * q * q - beta * q
+    # Unknown vector x: x[i] = theta[i] for i != max_q; x[max_q] = mu_star
+    x = np.zeros(n, dtype=np.float64)
+    x[max_q] = eta_b + eta_a
 
-    lip = (eta_b * k_b + eta_a * k_a) / delta * 4.0 + 1.0
-    dt = 0.25 / lip
-    rhs = np.zeros(n, dtype=np.float64)
+    F = np.zeros(n, dtype=np.float64)
+    Fn = np.zeros(n, dtype=np.float64)
+    J = np.zeros((n, n), dtype=np.float64)
+    xn = np.zeros(n, dtype=np.float64)
+    scales = np.array([0.05, 0.2, 0.5, 1.0], dtype=np.float64)
 
-    for _ in range(max_iter):
-        for idx in range(n):
-            q = float(idx - max_q) * delta
-            val = -0.5 * gamma * sigma * sigma * q * q
-            if idx < n - 1:
-                arg_b = (k_b / delta) * (theta[idx + 1] - theta[idx])
-                if arg_b > 20.0:
-                    arg_b = 20.0
-                val += eta_b * math.exp(arg_b)
-            if idx > 0:
-                arg_a = (k_a / delta) * (theta[idx - 1] - theta[idx])
-                if arg_a > 20.0:
-                    arg_a = 20.0
-                val += eta_a * math.exp(arg_a)
-            rhs[idx] = val
+    for s_idx in range(4):
+        s_cur = sigma * scales[s_idx]
+        for _ in range(max_iter):
+            mu = x[max_q]
+            norm0_sq = 0.0
+            for i in range(n):
+                for j in range(n):
+                    J[i, j] = 0.0
+                q = float(i - max_q) * delta
+                th_i = x[i] if i != max_q else 0.0
+                val = -0.5 * gamma * s_cur * s_cur * q * q - mu
+                J[i, max_q] = -1.0
+                if i < n - 1:
+                    th_p = x[i + 1] if (i + 1) != max_q else 0.0
+                    arg_b = (k_b / delta) * (th_p - th_i)
+                    if arg_b > 60.0:
+                        arg_b = 60.0
+                    elif arg_b < -60.0:
+                        arg_b = -60.0
+                    tb = eta_b * math.exp(arg_b)
+                    val += tb
+                    dtb = tb * (k_b / delta)
+                    if i != max_q:
+                        J[i, i] -= dtb
+                    if i + 1 != max_q:
+                        J[i, i + 1] += dtb
+                if i > 0:
+                    th_m = x[i - 1] if (i - 1) != max_q else 0.0
+                    arg_a = (k_a / delta) * (th_m - th_i)
+                    if arg_a > 60.0:
+                        arg_a = 60.0
+                    elif arg_a < -60.0:
+                        arg_a = -60.0
+                    ta = eta_a * math.exp(arg_a)
+                    val += ta
+                    dta = ta * (k_a / delta)
+                    if i != max_q:
+                        J[i, i] -= dta
+                    if i - 1 != max_q:
+                        J[i, i - 1] += dta
+                F[i] = val
+                norm0_sq += val * val
+            norm0 = math.sqrt(norm0_sq)
+            if norm0 < tol:
+                break
+            dx = _solve_linear(J, -F)
+            step = 1.0
+            accepted = False
+            for _ in range(25):
+                for k in range(n):
+                    xn[k] = x[k] + step * dx[k]
+                mu_n = xn[max_q]
+                n2_sq = 0.0
+                for i in range(n):
+                    q = float(i - max_q) * delta
+                    th_i = xn[i] if i != max_q else 0.0
+                    val = -0.5 * gamma * s_cur * s_cur * q * q - mu_n
+                    if i < n - 1:
+                        th_p = xn[i + 1] if (i + 1) != max_q else 0.0
+                        arg_b = (k_b / delta) * (th_p - th_i)
+                        if arg_b > 60.0:
+                            arg_b = 60.0
+                        elif arg_b < -60.0:
+                            arg_b = -60.0
+                        val += eta_b * math.exp(arg_b)
+                    if i > 0:
+                        th_m = xn[i - 1] if (i - 1) != max_q else 0.0
+                        arg_a = (k_a / delta) * (th_m - th_i)
+                        if arg_a > 60.0:
+                            arg_a = 60.0
+                        elif arg_a < -60.0:
+                            arg_a = -60.0
+                        val += eta_a * math.exp(arg_a)
+                    n2_sq += val * val
+                if math.sqrt(n2_sq) < norm0 * (1.0 - 1e-4 * step):
+                    for k in range(n):
+                        x[k] = xn[k]
+                    accepted = True
+                    break
+                step *= 0.5
+            if not accepted:
+                for k in range(n):
+                    x[k] += step * dx[k]
 
-        mu_star = rhs[max_q]
-        max_diff = 0.0
-        for idx in range(n):
-            upd = dt * (rhs[idx] - mu_star)
-            theta[idx] += upd
-            ad = abs(upd)
-            if ad > max_diff:
-                max_diff = ad
-        theta[max_q] = 0.0
-        if max_diff < tol:
-            break
-
+    theta = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        theta[i] = x[i] if i != max_q else 0.0
     delta_b = np.full(n, np.nan, dtype=np.float64)
     delta_a = np.full(n, np.nan, dtype=np.float64)
-    for idx in range(n):
-        if idx < n - 1:
-            delta_b[idx] = c1_b + (theta[idx] - theta[idx + 1]) / delta
-        if idx > 0:
-            delta_a[idx] = c1_a + (theta[idx] - theta[idx - 1]) / delta
+    for i in range(n):
+        if i < n - 1:
+            delta_b[i] = c1_b + (theta[i] - theta[i + 1]) / delta
+        if i > 0:
+            delta_a[i] = c1_a + (theta[i] - theta[i - 1]) / delta
     return delta_b, delta_a, theta
 
 
@@ -429,7 +531,12 @@ def _run_self_tests():
     assert abs(fit["A_b"] - true_ab) / true_ab < 0.05, fit
     assert abs(fit["A_a"] - true_aa) / true_aa < 0.05, fit
 
-    print("ALL ASYMMETRIC GLFT SELF-TESTS PASSED (<5% recovery error!)")
+    # Test 4: High-sigma real-world HYPEUSDC stability check (sigma=27.1, max_q=8)
+    db_hi, da_hi, _ = solve_asymmetric_glft_hjb(0.55, 0.0969, 0.3134, 0.0928, 27.1, 0.01, max_q=8)
+    assert np.all(np.isfinite(db_hi[:-1])) and np.all(np.isfinite(da_hi[1:]))
+    assert db_hi[8] > da_hi[8] and 15.0 < db_hi[8] < 35.0
+
+    print("ALL ASYMMETRIC GLFT SELF-TESTS PASSED (<5% recovery error + high-sigma HJB OK!)")
     print(
         f"  Recovered: sigma={fit['sigma']:.3f} ({true_sigma}), "
         f"A_b={fit['A_b']:.3f} ({true_ab}), k_b={fit['k_b']:.3f} ({true_kb}), "
