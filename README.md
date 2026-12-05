@@ -20,7 +20,7 @@
 | **`06_dual_leg_hedge_mm/`** | [`dual_glft.py`](06_dual_leg_hedge_mm/dual_glft.py) | **`USDC` 做市 + `USDT` 永续实时 Delta 对冲**<br>在 `USDC` 端吃单后，同步到流动的 `USDT` 盘口挂 Maker/Taker 对冲掉库存风险。 | ❌ **VIP0 费率下已证伪**<br>VIP0 下 `USDT` 单边 `2 bp` Maker（双边 `4 bp`）/ `5 bp` Taker 手续费墙必然吃干 `+1.0~1.6 bp` 做市毛利；仅适用于 VIP5+/负返佣机构账户。 |
 | **`07_eth_fill_adverse/`** | [`fill_features.py`](07_eth_fill_adverse/fill_features.py) | **`ETHUSDC` 逐笔成交逆向选择（毒单）预测过滤**<br>在 Kaggle 上用 46 个严格因果微观特征预测每笔成交的 1s/60s Markout，尝试提前撤掉最毒 10% 挂单。 | ❌ **主流大币 `ETH` 上已证伪（未通过验收）**<br>`ETH` 100ms~5s 方向预测虽准到 `85~89%`，但真实移动幅度仅 `0.06~0.32 bp`；剔除最毒 10% 仅改善 `+0.033 bp`（未跑赢安慰剂），基线仍整体为负。 |
 | **`08_usdc_symbol_screen/`** | [`symbol_screen.py`](08_usdc_symbol_screen/symbol_screen.py) | **全市场 `USDC-M` 永续微观结构初筛脚本**<br>扫描所有 `USDC` 永续的 tick 大小、100ms/1s 静止概率、被动成交 100ms~5s Markout 与盘口不平衡响应。 | 🔎 **基础选池工具（已完成使命）**<br>用数据证明了主流大币的“负 Markout + 队尾诅咒”，直接确立了转向冷门/中盘宽价差 `USDC` 池的研究方向。 |
-| **`09_asymmetric_glft_base/`** | [`asymmetric_glft.py`](09_asymmetric_glft_base/asymmetric_glft.py) | **买卖分离成交强度 GLFT 基础模型（含参数拟合 + 闭式/精确 HJB 求解）**<br>分别从主动卖单穿透深度拟合买侧 $(A_b, k_b)$、从主动买单穿透深度拟合卖侧 $(A_a, k_a)$（带离散步泊松风险率无偏修正 + 逆方差加权 WLS + 稀疏回退），同时提供闭式非对称 GLFT 公式与有限库存精确 HJB 求解器。 | 🧩 **纯净基础引擎（内置自测全过，参数还原误差 `<5%`）**<br>独立零依赖模块，可直接接入币安 `aggTrades` / L2 数据或作为新策略底座。 |
+| **`09_asymmetric_glft_base/`** | [`asymmetric_glft.py`](09_asymmetric_glft_base/asymmetric_glft.py) | **极简买卖分离成交强度 GLFT + 标准 `hftbacktest` 回测循环**<br>~90 行极简闭式买卖分离拟合（买侧 $(A_b,k_b)$ / 卖侧 $(A_a,k_a)$，泊松无偏修正 + 逆方差 WLS + 跨币美元量纲 `gamma_from_usdc`），直连 `@njit` `hftbacktest==2.4.4` 策略回放与 `.npz` 一键回测封装。 | 🧩 **极简即插即用底座（自测全过）**<br>Kaggle 把谷歌云盘 `.tsv.zst` 转成 `.npz` 后可直接调用 `run_backtest_from_npz(...)` 开跑。 |
 
 ---
 
