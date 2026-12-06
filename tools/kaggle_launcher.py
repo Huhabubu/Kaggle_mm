@@ -19,9 +19,37 @@ from pathlib import Path
 HBT_VERSION = "2.4.4"
 
 CELL = r"""
-import base64, io, json, os, subprocess, sys, tarfile, time
+import base64, io, json, os, pathlib, subprocess, sys, tarfile, time, zipfile
 
 JOB = json.loads(__JOB__)
+
+def _resolve_dataset_dir(dataset_id):
+    if not dataset_id:
+        return ""
+    slug = dataset_id.split("/")[-1]
+    candidates = [
+        pathlib.Path("/kaggle/input") / slug,
+        pathlib.Path("/kaggle/input/datasets") / dataset_id,
+        pathlib.Path("/kaggle/input"),
+    ]
+    mount = None
+    for c in candidates:
+        if c.is_dir():
+            if any(c.rglob("*.npz")) or any(c.rglob("*.zip")):
+                mount = c
+                break
+    if mount is None:
+        print("KAGGLE_INPUT_TREE:", [str(p) for p in pathlib.Path("/kaggle/input").rglob("*")][:40], flush=True)
+        return str(candidates[0])
+    if any(mount.rglob("*.npz")):
+        return str(mount)
+    # Handle --dir-mode zip archives if Kaggle kept them zipped
+    unpack = pathlib.Path("/tmp/kaggle_npz_unpacked")
+    unpack.mkdir(parents=True, exist_ok=True)
+    for zf in sorted(mount.rglob("*.zip")):
+        with zipfile.ZipFile(zf) as z:
+            z.extractall(unpack / zf.stem)
+    return str(unpack)
 root = "/tmp/kaggle_mm_strategy"
 os.makedirs(root, exist_ok=True)
 with tarfile.open(fileobj=io.BytesIO(base64.b64decode("__BUNDLE__")), mode="r:gz") as tf:
@@ -58,7 +86,10 @@ with open(os.path.join(work, "run.log"), "w", encoding="utf-8") as log:
     log.write("VERSIONS hftbacktest numba numpy polars: " + ver.stdout + ver.stderr + "\n")
     log.flush()
     if pip.returncode == 0:
-        cmd = [sys.executable, "-u", os.path.join(root, JOB["entry"]), *JOB["args"]]
+        ds_dir = _resolve_dataset_dir(JOB.get("dataset_id", ""))
+        resolved_args = [ds_dir if a == "__DATASET_DIR__" else a for a in JOB["args"]]
+        print("RESOLVED_DATASET_DIR:", ds_dir, flush=True)
+        cmd = [sys.executable, "-u", os.path.join(root, JOB["entry"]), *resolved_args]
         proc = subprocess.Popen(
             cmd, cwd=work, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -128,6 +159,7 @@ def main():
         "args": shlex.split(args.strategy_args),
         "pythonpath": [".", "tools", args.strategy_dir],
         "hbt_version": HBT_VERSION,
+        "dataset_id": args.dataset_id,
         "git_sha": args.git_sha,
         "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
     }
