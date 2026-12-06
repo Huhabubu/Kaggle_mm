@@ -193,6 +193,9 @@ def run_asymmetric_glft_hbt(
     recorder=None,
     record_every=100,          # record state every 10s (100 * 100ms) when recorder is provided
     rank_sample_every=10,      # sample L2 buy/sell quote ranks every 1s (10 * 100ms)
+    use_ref=False,             # True when asset 1 (e.g. HYPEUSDT) is loaded as fair-price anchor
+    ref_tick_size=0.001,
+    basis_tau_s=120.0,         # EMA time constant (seconds) for basis = mid_usdc - mid_ref
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
@@ -222,6 +225,13 @@ def run_asymmetric_glft_hbt(
     n_cancels = 0
     max_abs_pos = 0.0
 
+    # Optional cross-market EMA basis anchor: fair_usdc = mid_ref + EMA(mid_usdc - mid_ref)
+    alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
+    ema_basis = np.nan
+    sum_basis_px = 0.0
+    sum_abs_disloc_t = 0.0
+    n_basis = 0
+
     # Fit & quote telemetry
     n_refits = 0
     n_fallback = 0
@@ -239,7 +249,27 @@ def run_asymmetric_glft_hbt(
             hbt.clear_last_trades(0)
             continue
 
-        mid = 0.5 * (bb + ba)
+        raw_mid = 0.5 * (bb + ba)
+        if use_ref:
+            rdepth = hbt.depth(1)
+            rbb = rdepth.best_bid_tick
+            rba = rdepth.best_ask_tick
+            if rbb <= 0 or rba <= rbb or rba >= 1_000_000_000:
+                hbt.clear_last_trades(0)
+                continue
+            mid_usdc_px = raw_mid * tick_size
+            mid_ref_px = 0.5 * (rbb + rba) * ref_tick_size
+            basis = mid_usdc_px - mid_ref_px
+            if not math.isfinite(ema_basis):
+                ema_basis = basis
+            else:
+                ema_basis = (1.0 - alpha_ema) * ema_basis + alpha_ema * basis
+            mid = (mid_ref_px + ema_basis) / tick_size
+            sum_basis_px += ema_basis
+            sum_abs_disloc_t += abs(mid - raw_mid)
+            n_basis += 1
+        else:
+            mid = raw_mid
         max_sell_pen = 0.0
         max_buy_pen = 0.0
         if math.isfinite(prev_mid):
@@ -399,6 +429,8 @@ def run_asymmetric_glft_hbt(
         sum_skew / n_refits if n_refits > 0 else 0.0,
         sum_bid_dist_t / n_bid_dist if n_bid_dist > 0 else 0.0,
         sum_ask_dist_t / n_ask_dist if n_ask_dist > 0 else 0.0,
+        sum_basis_px / n_basis if n_basis > 0 else 0.0,
+        sum_abs_disloc_t / n_basis if n_basis > 0 else 0.0,
     ], dtype=np.float64)
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
@@ -467,6 +499,10 @@ def run_backtest_from_npz(
     recorder_capacity=100_000,
     resample="5m",
     trading_days_per_year=365,
+    ref_npz_paths=None,
+    ref_tick_size=None,
+    ref_lot_size=None,
+    basis_tau_s=120.0,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -483,8 +519,25 @@ def run_backtest_from_npz(
         .lot_size(lot_size)
         .last_trades_capacity(last_trades_capacity)
     )
-    hbt = HashMapMarketDepthBacktest([asset])
-    recorder = Recorder(1, recorder_capacity) if record_every > 0 else None
+    assets = [asset]
+    use_ref = bool(ref_npz_paths)
+    r_tick = float(ref_tick_size) if ref_tick_size is not None else float(tick_size)
+    r_lot = float(ref_lot_size) if ref_lot_size is not None else float(lot_size)
+    if use_ref:
+        ref_asset = (
+            BacktestAsset()
+            .data(list(ref_npz_paths) if isinstance(ref_npz_paths, (list, tuple)) else [ref_npz_paths])
+            .linear_asset(1.0)
+            .constant_order_latency(latency_ns, latency_ns)
+            .risk_adverse_queue_model()
+            .no_partial_fill_exchange()
+            .trading_value_fee_model(maker_fee, taker_fee)
+            .tick_size(r_tick)
+            .lot_size(r_lot)
+        )
+        assets.append(ref_asset)
+    hbt = HashMapMarketDepthBacktest(assets)
+    recorder = Recorder(len(assets), recorder_capacity) if record_every > 0 else None
     (
         equity, position, trading_value, fee, num_trades,
         max_abs_pos, submits, cancels, rank_hist, diff_hist, fm,
@@ -493,6 +546,9 @@ def run_backtest_from_npz(
         max_units=max_units, grid_ticks=grid_ticks, allow_inside=allow_inside,
         recorder=recorder.recorder if recorder is not None else None,
         record_every=record_every,
+        use_ref=use_ref,
+        ref_tick_size=r_tick,
+        basis_tau_s=basis_tau_s,
     )
     hbt.close()
 
@@ -519,6 +575,8 @@ def run_backtest_from_npz(
             "skew_q_ticks": round(float(fm[9]), 3),
             "live_bid_dist_from_bb_ticks": round(float(fm[10]), 2),
             "live_ask_dist_from_ba_ticks": round(float(fm[11]), 2),
+            "mean_ema_basis_px": round(float(fm[12]), 6),
+            "mean_abs_anchor_disloc_ticks": round(float(fm[13]), 3),
         },
         "level_ranks": {
             "live_bid": summarize_rank_hist(rank_hist[0]),
@@ -607,6 +665,10 @@ def _cli():
     ap.add_argument("--maker-fee", type=float, default=0.0)
     ap.add_argument("--taker-fee", type=float, default=0.0005)
     ap.add_argument("--latency-ms", type=float, default=1.0)
+    ap.add_argument("--ref-symbol", default="", help="Optional reference leader symbol (e.g. HYPEUSDT)")
+    ap.add_argument("--ref-tick-size", type=float, default=None)
+    ap.add_argument("--basis-tau", type=float, default=120.0, help="EMA time constant in seconds for basis")
+    ap.add_argument("--no-inside", action="store_true", help="Disable quoting inside best_bid/best_ask")
     ap.add_argument("--resample", default="5m")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
@@ -630,7 +692,15 @@ def _cli():
     if not npz_files:
         raise FileNotFoundError(f"No .npz files found under {args.npz_dir}")
 
-    print(f"Running 09_asymmetric_glft_base on {args.symbol} | {len(npz_files)} npz files | gamma={args.gamma}", flush=True)
+    ref_npz_files = None
+    if args.ref_symbol.strip():
+        ref_lo = args.ref_symbol.strip().lower()
+        ref_npz_files = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_lo in p.name.lower())
+        if not ref_npz_files:
+            raise FileNotFoundError(f"No reference .npz files matching {args.ref_symbol} under {args.npz_dir}")
+        print(f"Loaded ref anchor {args.ref_symbol.upper()}: {len(ref_npz_files)} npz files | basis_tau={args.basis_tau}s", flush=True)
+
+    print(f"Running 09_asymmetric_glft_base on {args.symbol} | {len(npz_files)} npz files | gamma={args.gamma} | ref={args.ref_symbol or 'none'}", flush=True)
     res = run_backtest_from_npz(
         npz_paths=npz_files,
         tick_size=args.tick_size,
@@ -642,7 +712,11 @@ def _cli():
         maker_fee=args.maker_fee,
         taker_fee=args.taker_fee,
         latency_ns=int(args.latency_ms * 1_000_000),
+        allow_inside=not args.no_inside,
         resample=args.resample,
+        ref_npz_paths=ref_npz_files,
+        ref_tick_size=args.ref_tick_size,
+        basis_tau_s=args.basis_tau,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
@@ -651,6 +725,9 @@ def _cli():
         "status": "complete",
         "config": {
             "symbol": args.symbol.upper(),
+            "ref_symbol": args.ref_symbol.upper() if args.ref_symbol.strip() else "",
+            "basis_tau_s": args.basis_tau if args.ref_symbol.strip() else None,
+            "allow_inside": not args.no_inside,
             "num_npz_files": len(npz_files),
             "tick_size": args.tick_size,
             "lot_size": args.lot_size,
