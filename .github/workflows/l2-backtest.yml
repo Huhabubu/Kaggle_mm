@@ -15,6 +15,9 @@ on:
         description: "Target symbol (e.g. HYPEUSDC)"
         default: "HYPEUSDC"
         required: true
+      ref_symbol:
+        description: "Optional reference leader symbol (e.g. HYPEUSDT)"
+        default: ""
       last_hours:
         description: "Trailing sealed hours from Google Drive (0 = all)"
         default: "48"
@@ -81,8 +84,10 @@ jobs:
           set -euo pipefail
           [[ -n "$RCLONE_CONF_B64" ]] || { echo "::error::Missing GitHub Secret RCLONE_CONF_B64"; exit 2; }
           mkdir -p "$RUNNER_TEMP/l2_npz"
+          SYMS="${{ inputs.symbol }}"
+          if [[ -n "${{ inputs.ref_symbol }}" ]]; then SYMS="$SYMS,${{ inputs.ref_symbol }}"; fi
           python -u tools/gdrive_l2_loader.py \
-            --symbols "${{ inputs.symbol }}" \
+            --symbols "$SYMS" \
             --out-dir "$RUNNER_TEMP/l2_npz" \
             --last-hours "${{ inputs.last_hours || '48' }}" \
             --start-hour "${{ inputs.start_hour }}" \
@@ -95,9 +100,12 @@ jobs:
           set -euo pipefail
           mkdir -p backtest_out
           PYTHONPATH=".:tools:${{ inputs.strategy_dir }}" \
+          REF_FLAG=""
+          if [[ -n "${{ inputs.ref_symbol }}" ]]; then REF_FLAG="--ref-symbol ${{ inputs.ref_symbol }}"; fi
           python -u "${{ inputs.strategy_dir }}/${{ inputs.entry }}" \
-            --npz-dir "$RUNNER_TEMP/l2_npz/${{ inputs.symbol }}" \
+            --npz-dir "$RUNNER_TEMP/l2_npz" \
             --symbol "${{ inputs.symbol }}" \
+            $REF_FLAG \
             ${{ inputs.strategy_args }} \
             --out-json backtest_out/report.json | tee backtest_out/run.log
 
@@ -188,7 +196,9 @@ jobs:
           PY
           fi
 
-          STRAT_ARGS="--npz-dir __DATASET_DIR__ --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
+          REF_FLAG=""
+          if [[ -n "${{ inputs.ref_symbol }}" ]]; then REF_FLAG="--ref-symbol ${{ inputs.ref_symbol }}"; fi
+          STRAT_ARGS="--npz-dir __DATASET_DIR__ --symbol ${{ inputs.symbol }} $REF_FLAG ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
           python tools/kaggle_launcher.py \
             --nb-dir "$RUNNER_TEMP/nb" \
             --repo . \
