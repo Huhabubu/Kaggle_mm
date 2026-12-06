@@ -30,8 +30,9 @@ def _extract_ms_runs(ms_arr, is_buy_arr, px_arr, qty_arr, tick_size):
     n = ms_arr.shape[0]
     if n == 0:
         empty_i = np.zeros(0, np.int64)
+        empty_b = np.zeros(0, np.int8)
         empty_f = np.zeros(0, np.float64)
-        return empty_i, empty_i, empty_f, empty_f, empty_f, empty_i, 0
+        return empty_i, empty_b, empty_f, empty_f, empty_f, empty_b, 0
 
     run_n = np.empty(n, np.int64)
     run_side = np.empty(n, np.int8)      # 1=BUY, -1=SELL
