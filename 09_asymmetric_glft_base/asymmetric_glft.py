@@ -197,6 +197,7 @@ def run_asymmetric_glft_hbt(
     use_ref=False,             # True when asset 1 (e.g. HYPEUSDT) is loaded as fair-price anchor
     ref_tick_size=0.001,
     basis_tau_s=120.0,         # EMA time constant (seconds) for basis = mid_usdc - mid_ref
+    quote_from_touch=False,    # True => anchor outside touch: fair - half_spr - db (<= bb) / fair + half_spr + da (>= ba)
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single/dual-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
@@ -343,18 +344,19 @@ def run_asymmetric_glft_hbt(
 
         db = max(min_half_ticks, half_b0 + skew_q * q) if allow_b else 0.0
         da = max(min_half_ticks, half_a0 - skew_q * q) if allow_a else 0.0
-        want_b = int(math.floor(mid - db))
-        want_a = int(math.ceil(mid + da))
-        if allow_inside:
-            if want_b > ba - 1:
-                want_b = ba - 1
-            if want_a < bb + 1:
-                want_a = bb + 1
-        else:
+        touch_off = 0.5 * (ba - bb) if quote_from_touch else 0.0
+        want_b = int(math.floor(mid - touch_off - db))
+        want_a = int(math.ceil(mid + touch_off + da))
+        if quote_from_touch or not allow_inside:
             if want_b > bb:
                 want_b = bb
             if want_a < ba:
                 want_a = ba
+        else:
+            if want_b > ba - 1:
+                want_b = ba - 1
+            if want_a < bb + 1:
+                want_a = bb + 1
         if want_b >= want_a:
             want_b = bb
             want_a = ba
@@ -362,9 +364,14 @@ def run_asymmetric_glft_hbt(
         # Sample real-time L2 buy/sell level ranks
         if is_fit_tick and rank_sample_every > 0 and step % rank_sample_every == 0:
             # 1) Pure q=0 asymmetric quote level ranks
-            q0_b = int(math.floor(mid - max(min_half_ticks, half_b0)))
-            q0_a = int(math.ceil(mid + max(min_half_ticks, half_a0)))
-            if allow_inside:
+            q0_b = int(math.floor(mid - touch_off - max(min_half_ticks, half_b0)))
+            q0_a = int(math.ceil(mid + touch_off + max(min_half_ticks, half_a0)))
+            if quote_from_touch or not allow_inside:
+                if q0_b > bb:
+                    q0_b = bb
+                if q0_a < ba:
+                    q0_a = ba
+            else:
                 if q0_b > ba - 1:
                     q0_b = ba - 1
                 if q0_a < bb + 1:
@@ -514,6 +521,7 @@ def run_backtest_from_npz(
     ref_lot_size=None,
     basis_tau_s=120.0,
     step_ms=100.0,
+    quote_from_touch=False,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -561,6 +569,7 @@ def run_backtest_from_npz(
         use_ref=use_ref,
         ref_tick_size=r_tick,
         basis_tau_s=basis_tau_s,
+        quote_from_touch=quote_from_touch,
     )
     hbt.close()
 
@@ -682,6 +691,7 @@ def _cli():
     ap.add_argument("--basis-tau", type=float, default=120.0, help="EMA time constant in seconds for basis")
     ap.add_argument("--step-ms", type=float, default=100.0, help="Quote/cancel wakeup cadence in ms (e.g. 100 or 10)")
     ap.add_argument("--no-inside", action="store_true", help="Disable quoting inside best_bid/best_ask")
+    ap.add_argument("--quote-from-touch", action="store_true", help="Quote outside best_bid/best_ask: fair - half_spr - db / fair + half_spr + da")
     ap.add_argument("--resample", default="5m")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
@@ -731,6 +741,7 @@ def _cli():
         ref_tick_size=args.ref_tick_size,
         basis_tau_s=args.basis_tau,
         step_ms=args.step_ms,
+        quote_from_touch=args.quote_from_touch,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
@@ -741,7 +752,8 @@ def _cli():
             "symbol": args.symbol.upper(),
             "ref_symbol": args.ref_symbol.upper() if args.ref_symbol.strip() else "",
             "basis_tau_s": args.basis_tau if args.ref_symbol.strip() else None,
-            "allow_inside": not args.no_inside,
+            "allow_inside": (not args.no_inside) and (not args.quote_from_touch),
+            "quote_from_touch": args.quote_from_touch,
             "num_npz_files": len(npz_files),
             "tick_size": args.tick_size,
             "lot_size": args.lot_size,
