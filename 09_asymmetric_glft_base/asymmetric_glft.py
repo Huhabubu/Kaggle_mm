@@ -623,10 +623,10 @@ def _cli():
         print(f"SLIM ASYMMETRIC GLFT OK | HAS_HBT={HAS_HBT} | HYPE q=0: db={hb2:.2f}t, da={ha2:.2f}t")
         return
 
-    npz_files = sorted(glob.glob(str(args.npz_dir / "*.npz")))
+    sym_lo = args.symbol.lower()
+    npz_files = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_lo in p.name.lower())
     if not npz_files:
-        # Also support nested <npz_dir>/<SYMBOL>/*.npz (e.g. Kaggle dataset root)
-        npz_files = sorted(glob.glob(str(args.npz_dir / args.symbol.upper() / "*.npz")))
+        npz_files = sorted(str(p) for p in args.npz_dir.rglob("*.npz"))
     if not npz_files:
         raise FileNotFoundError(f"No .npz files found under {args.npz_dir}")
 
