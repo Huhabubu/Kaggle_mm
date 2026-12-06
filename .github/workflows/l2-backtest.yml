@@ -142,14 +142,14 @@ jobs:
           print(f"KAGGLE_NB_EXISTS={1 if nb_id in krefs else 0}")
           PY
           cat "$RUNNER_TEMP/kaggle.env" | tee -a "$GITHUB_ENV"
+          set -a; source "$RUNNER_TEMP/kaggle.env"; set +a
 
-          # Write private dataset metadata (isPrivate=true strictly enforced)
+          # Write private dataset metadata (kaggle datasets create without --public is strictly private)
           cat > "$RUNNER_TEMP/l2_npz/dataset-metadata.json" <<EOF
           {
-            "title": "Tokyo L2 USDC NPZ (Private)",
+            "title": "Tokyo L2 USDC NPZ Private",
             "id": "$KAGGLE_DATASET_ID",
-            "licenses": [{"name": "CC0-1.0"}],
-            "isPrivate": true
+            "licenses": [{"name": "CC0-1.0"}]
           }
           EOF
           if [[ "$KAGGLE_DATASET_EXISTS" == "1" ]]; then
@@ -181,7 +181,7 @@ jobs:
           PY
           fi
 
-          STRAT_ARGS="--npz-dir /kaggle/input/$DATASET_NAME/${{ inputs.symbol }} --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
+          STRAT_ARGS="--npz-dir /kaggle/input/$DATASET_NAME --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
           python tools/kaggle_launcher.py \
             --nb-dir "$RUNNER_TEMP/nb" \
             --repo . \
