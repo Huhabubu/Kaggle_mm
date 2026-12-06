@@ -27,3 +27,15 @@
 ## 完整实验历史与运行环境去哪找？
 - **完整可运行代码、单元测试与 GitHub Actions 流水线**：留在 `main` 分支与 `feat/perp-spread-arb` 分支，本分支只保留精简核心源码供查阅与独立二次开发。
 - **实时东京 15 对（30 合约）`USDT+USDC` L2 原始数据**：当前正由冠军机 `tokyo-arb-az4` 持续采集落盘（`~4.8 GB/天`），供后续对 `01 / 02 / 03` 开展连续多日真实 L2 回测。
+
+---
+
+## 公共数据与 Kaggle 回测基础设施（唯一一份，所有策略共用）
+
+为保持**一个文件夹一个策略**的整洁结构，所有策略共用根目录下的 `tools/` 和 `.github/workflows/l2-backtest.yml`，**各策略文件夹内不重复拷贝下载/发包代码**：
+
+- `tools/gdrive_l2_loader.py`：使用 GitHub Secret `RCLONE_CONF_B64` 从 Google Drive (`gdrive_main:tokyo_l2_usdc_usdt/raw/binance_futures/`) 按时段拉取封口 `.tsv.zst`，流式转换为 `hftbacktest` 校验通过的 `.npz`（自动修复跨小时时间戳并立即删除临时 `.tsv.zst`）。
+- `tools/kaggle_launcher.py`：通用私有 Kaggle Notebook 打包器，仅打包 `tools/` + 指定的单个策略文件夹，挂载私有 Kaggle Dataset（`/kaggle/input/tokyo-l2-usdc-npz/`），**零 Google Drive 凭证进入 Kaggle**。
+- `.github/workflows/l2-backtest.yml`：统一手动触发工作流，支持一键选择 `strategy_dir`、`symbol`、`last_hours`、`strategy_args` 与执行引擎：
+  - `engine: kaggle`：Google Drive → Private Kaggle Dataset → Private Kaggle Notebook（复用 `KAGGLE_API_TOKEN`）→ 取回 `report.json` 与日志；
+  - `engine: github`：GitHub Actions runner 直接拉取并回测（快速免排队）。
