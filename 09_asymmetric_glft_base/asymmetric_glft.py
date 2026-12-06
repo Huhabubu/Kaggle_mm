@@ -198,6 +198,7 @@ def run_asymmetric_glft_hbt(
     ref_tick_size=0.001,
     basis_tau_s=120.0,         # EMA time constant (seconds) for basis = mid_usdc - mid_ref
     quote_from_touch=False,    # True => anchor outside touch: fair - half_spr - db (<= bb) / fair + half_spr + da (>= ba)
+    reprice_ticks=0,           # keep resting order if |order_tick - want_tick| <= reprice_ticks (> reprice_ticks triggers cancel)
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single/dual-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
@@ -406,13 +407,13 @@ def run_asymmetric_glft_hbt(
         while vals.has_next():
             o = vals.get()
             if o.side == BUY:
-                if allow_b and o.price_tick == want_b and not have_b:
+                if allow_b and abs(o.price_tick - want_b) <= reprice_ticks and not have_b:
                     have_b = True
                 elif o.cancellable:
                     hbt.cancel(0, o.order_id, False)
                     n_cancels += 1
             elif o.side == SELL:
-                if allow_a and o.price_tick == want_a and not have_a:
+                if allow_a and abs(o.price_tick - want_a) <= reprice_ticks and not have_a:
                     have_a = True
                 elif o.cancellable:
                     hbt.cancel(0, o.order_id, False)
@@ -522,6 +523,7 @@ def run_backtest_from_npz(
     basis_tau_s=120.0,
     step_ms=100.0,
     quote_from_touch=False,
+    reprice_ticks=0,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -570,6 +572,7 @@ def run_backtest_from_npz(
         ref_tick_size=r_tick,
         basis_tau_s=basis_tau_s,
         quote_from_touch=quote_from_touch,
+        reprice_ticks=int(reprice_ticks),
     )
     hbt.close()
 
@@ -692,6 +695,7 @@ def _cli():
     ap.add_argument("--step-ms", type=float, default=100.0, help="Quote/cancel wakeup cadence in ms (e.g. 100 or 10)")
     ap.add_argument("--no-inside", action="store_true", help="Disable quoting inside best_bid/best_ask")
     ap.add_argument("--quote-from-touch", action="store_true", help="Quote outside best_bid/best_ask: fair - half_spr - db / fair + half_spr + da")
+    ap.add_argument("--reprice-ticks", type=int, default=0, help="Deadband in ticks: cancel/reprice only when |order - want| > reprice_ticks")
     ap.add_argument("--resample", default="5m")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
@@ -742,6 +746,7 @@ def _cli():
         basis_tau_s=args.basis_tau,
         step_ms=args.step_ms,
         quote_from_touch=args.quote_from_touch,
+        reprice_ticks=args.reprice_ticks,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
@@ -754,6 +759,7 @@ def _cli():
             "basis_tau_s": args.basis_tau if args.ref_symbol.strip() else None,
             "allow_inside": (not args.no_inside) and (not args.quote_from_touch),
             "quote_from_touch": args.quote_from_touch,
+            "reprice_ticks": args.reprice_ticks,
             "num_npz_files": len(npz_files),
             "tick_size": args.tick_size,
             "lot_size": args.lot_size,
