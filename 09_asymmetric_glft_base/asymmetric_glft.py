@@ -182,9 +182,10 @@ def run_asymmetric_glft_hbt(
     order_qty,
     gamma=0.0015,
     max_units=8.0,
-    step_ns=100_000_000,       # 100ms step
-    window_steps=6000,         # 600s = 10 min rolling fit window
-    refit_every=50,            # refit every 5s
+    step_ns=100_000_000,       # quote/cancel wakeup step (e.g. 100ms or 10ms)
+    fit_step_ns=100_000_000,   # fixed 100ms bucket for rolling intensity/sigma fitting
+    window_steps=6000,         # 600s = 10 min rolling fit window (in fit_step_ns units)
+    refit_every=50,            # refit every 5s (50 * 100ms)
     grid_ticks=2.0,            # depth bin width in ticks
     max_bins=500,
     min_count=10,
@@ -197,8 +198,10 @@ def run_asymmetric_glft_hbt(
     ref_tick_size=0.001,
     basis_tau_s=120.0,         # EMA time constant (seconds) for basis = mid_usdc - mid_ref
 ):
-    """Standard hftbacktest==2.4.4 @njit loop for single-asset asymmetric-intensity GLFT."""
+    """Standard hftbacktest==2.4.4 @njit loop for single/dual-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
+    fit_step_s = fit_step_ns * 1e-9
+    sub_per_fit = max(1, int(round(fit_step_ns / step_ns)))
     dx_ring = np.zeros(window_steps, np.float64)
     bid_ring = np.zeros(window_steps, np.int32)
     ask_ring = np.zeros(window_steps, np.int32)
@@ -220,7 +223,10 @@ def run_asymmetric_glft_hbt(
     fitted = False
     half_b0 = half_a0 = skew_q = 0.0
     oid = 1
+    sub_step = 0
     step = 0
+    bucket_sell_pen = 0.0
+    bucket_buy_pen = 0.0
     n_submits = 0
     n_cancels = 0
     max_abs_pos = 0.0
@@ -270,56 +276,60 @@ def run_asymmetric_glft_hbt(
             n_basis += 1
         else:
             mid = raw_mid
-        max_sell_pen = 0.0
-        max_buy_pen = 0.0
         if math.isfinite(prev_mid):
-            dx_i, dx_n, dx_s1, dx_s2 = push_mid_change(dx_ring, dx_i, dx_n, dx_s1, dx_s2, mid - prev_mid)
             for tr in hbt.last_trades(0):
                 px_t = tr.px / tick_size
                 if (tr.ev & BUY_EVENT) == BUY_EVENT:
                     pen = px_t - prev_mid          # Market BUY -> hits ASK
-                    if pen > max_buy_pen:
-                        max_buy_pen = pen
+                    if pen > bucket_buy_pen:
+                        bucket_buy_pen = pen
                 else:
                     pen = prev_mid - px_t          # Market SELL -> hits BID
-                    if pen > max_sell_pen:
-                        max_sell_pen = pen
+                    if pen > bucket_sell_pen:
+                        bucket_sell_pen = pen
         hbt.clear_last_trades(0)
-        prev_mid = mid
 
-        b_bin = int(math.floor(max_sell_pen / grid_ticks))
-        a_bin = int(math.floor(max_buy_pen / grid_ticks))
-        p_bin = b_bin if b_bin >= a_bin else a_bin
-        b_i, b_n = push_depth(bid_ring, b_i, b_n, bid_cnt, b_bin)
-        a_i, a_n = push_depth(ask_ring, a_i, a_n, ask_cnt, a_bin)
-        p_i, p_n = push_depth(pool_ring, p_i, p_n, pool_cnt, p_bin)
-        step += 1
-        if recorder is not None and record_every > 0 and step % record_every == 0:
-            recorder.record(hbt)
+        sub_step += 1
+        is_fit_tick = (sub_step % sub_per_fit == 0)
+        if is_fit_tick:
+            if math.isfinite(prev_mid):
+                dx_i, dx_n, dx_s1, dx_s2 = push_mid_change(dx_ring, dx_i, dx_n, dx_s1, dx_s2, mid - prev_mid)
+            prev_mid = mid
 
-        if step < window_steps:
-            continue
-        if (step - window_steps) % refit_every == 0:
-            sig = compute_sigma(dx_n, dx_s1, dx_s2, step_s)
-            ab, kb, okb = fit_side_intensity(bid_cnt, b_n, step_s, grid_ticks, min_count, 3)
-            aa, ka, oka = fit_side_intensity(ask_cnt, a_n, step_s, grid_ticks, min_count, 3)
-            used_fb = False
-            if not (okb and oka):
-                ap, kp, okp = fit_side_intensity(pool_cnt, p_n, step_s, grid_ticks, min_count, 3)
-                if okp:
-                    used_fb = True
-                    if not okb:
-                        ab, kb, okb = 0.5 * ap, kp, True
-                    if not oka:
-                        aa, ka, oka = 0.5 * ap, kp, True
-            if okb and oka and sig > 0.0:
-                half_b0, half_a0, skew_q = asymmetric_glft_coefficients(ab, kb, aa, ka, sig, gamma, 1.0)
-                fitted = True
-                n_refits += 1
-                if used_fb:
-                    n_fallback += 1
-                sum_ab += ab; sum_kb += kb; sum_aa += aa; sum_ka += ka; sum_sig += sig
-                sum_hb0 += half_b0; sum_ha0 += half_a0; sum_skew += skew_q
+            b_bin = int(math.floor(bucket_sell_pen / grid_ticks))
+            a_bin = int(math.floor(bucket_buy_pen / grid_ticks))
+            p_bin = b_bin if b_bin >= a_bin else a_bin
+            b_i, b_n = push_depth(bid_ring, b_i, b_n, bid_cnt, b_bin)
+            a_i, a_n = push_depth(ask_ring, a_i, a_n, ask_cnt, a_bin)
+            p_i, p_n = push_depth(pool_ring, p_i, p_n, pool_cnt, p_bin)
+            bucket_sell_pen = 0.0
+            bucket_buy_pen = 0.0
+            step += 1
+
+            if recorder is not None and record_every > 0 and step % record_every == 0:
+                recorder.record(hbt)
+
+            if step >= window_steps and (step - window_steps) % refit_every == 0:
+                sig = compute_sigma(dx_n, dx_s1, dx_s2, fit_step_s)
+                ab, kb, okb = fit_side_intensity(bid_cnt, b_n, fit_step_s, grid_ticks, min_count, 3)
+                aa, ka, oka = fit_side_intensity(ask_cnt, a_n, fit_step_s, grid_ticks, min_count, 3)
+                used_fb = False
+                if not (okb and oka):
+                    ap, kp, okp = fit_side_intensity(pool_cnt, p_n, fit_step_s, grid_ticks, min_count, 3)
+                    if okp:
+                        used_fb = True
+                        if not okb:
+                            ab, kb, okb = 0.5 * ap, kp, True
+                        if not oka:
+                            aa, ka, oka = 0.5 * ap, kp, True
+                if okb and oka and sig > 0.0:
+                    half_b0, half_a0, skew_q = asymmetric_glft_coefficients(ab, kb, aa, ka, sig, gamma, 1.0)
+                    fitted = True
+                    n_refits += 1
+                    if used_fb:
+                        n_fallback += 1
+                    sum_ab += ab; sum_kb += kb; sum_aa += aa; sum_ka += ka; sum_sig += sig
+                    sum_hb0 += half_b0; sum_ha0 += half_a0; sum_skew += skew_q
         if not fitted:
             continue
 
@@ -350,7 +360,7 @@ def run_asymmetric_glft_hbt(
             want_a = ba
 
         # Sample real-time L2 buy/sell level ranks
-        if rank_sample_every > 0 and step % rank_sample_every == 0:
+        if is_fit_tick and rank_sample_every > 0 and step % rank_sample_every == 0:
             # 1) Pure q=0 asymmetric quote level ranks
             q0_b = int(math.floor(mid - max(min_half_ticks, half_b0)))
             q0_a = int(math.ceil(mid + max(min_half_ticks, half_a0)))
@@ -503,6 +513,7 @@ def run_backtest_from_npz(
     ref_tick_size=None,
     ref_lot_size=None,
     basis_tau_s=120.0,
+    step_ms=100.0,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -546,6 +557,7 @@ def run_backtest_from_npz(
         max_units=max_units, grid_ticks=grid_ticks, allow_inside=allow_inside,
         recorder=recorder.recorder if recorder is not None else None,
         record_every=record_every,
+        step_ns=int(round(step_ms * 1_000_000)),
         use_ref=use_ref,
         ref_tick_size=r_tick,
         basis_tau_s=basis_tau_s,
@@ -668,6 +680,7 @@ def _cli():
     ap.add_argument("--ref-symbol", default="", help="Optional reference leader symbol (e.g. HYPEUSDT)")
     ap.add_argument("--ref-tick-size", type=float, default=None)
     ap.add_argument("--basis-tau", type=float, default=120.0, help="EMA time constant in seconds for basis")
+    ap.add_argument("--step-ms", type=float, default=100.0, help="Quote/cancel wakeup cadence in ms (e.g. 100 or 10)")
     ap.add_argument("--no-inside", action="store_true", help="Disable quoting inside best_bid/best_ask")
     ap.add_argument("--resample", default="5m")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
@@ -717,6 +730,7 @@ def _cli():
         ref_npz_paths=ref_npz_files,
         ref_tick_size=args.ref_tick_size,
         basis_tau_s=args.basis_tau,
+        step_ms=args.step_ms,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
@@ -737,6 +751,7 @@ def _cli():
             "grid_ticks": args.grid_ticks,
             "maker_fee": args.maker_fee,
             "taker_fee": args.taker_fee,
+            "step_ms": args.step_ms,
             "latency_ms": args.latency_ms,
             "resample": args.resample,
         },
