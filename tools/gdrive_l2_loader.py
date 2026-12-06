@@ -317,15 +317,22 @@ def download_and_convert(
         raw_dir = out_dir / "_raw_zst" if keep_raw else tmp / "raw_zst"
         raw_dir.mkdir(parents=True, exist_ok=True)
 
-        # Download in small batches or full set (rclone copyto preserves exact order)
-        local_zsts = []
-        for idx, rel in enumerate(rels):
-            dst = raw_dir / f"{idx:03d}_{os.path.basename(rel)}"
-            subprocess.run(
-                ["rclone", "--config", cfg, "copyto", f"{remote}/{rel}", str(dst)],
-                check=True,
-            )
-            local_zsts.append(dst)
+        # Parallel download with rclone --transfers 8 --files-from (preserving exact hour order)
+        flist = tmp / "files_from.txt"
+        flist.write_text("\n".join(rels) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                "rclone", "--config", cfg, "copy", remote, str(raw_dir),
+                "--files-from", str(flist),
+                "--transfers", "8",
+                "--checkers", "8",
+            ],
+            check=True,
+        )
+        local_zsts = [raw_dir / rel for rel in rels]
+        missing = [p for p in local_zsts if not p.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing {len(missing)} downloaded files, e.g. {missing[0]}")
 
         manifest = convert_zst_stream(
             local_zsts,
