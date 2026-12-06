@@ -170,11 +170,13 @@ jobs:
             else
               kaggle datasets create -p "$RUNNER_TEMP/l2_npz" --dir-mode zip
             fi
-            for i in $(seq 1 20); do
+            # Wait for Kaggle async dataset version ingestion (status briefly reports previous version ready)
+            sleep 30
+            for i in $(seq 1 30); do
               st="$(kaggle datasets status "$KAGGLE_DATASET_ID" 2>&1 | tr 'A-Z' 'a-z' || true)"
               echo "dataset status ($i): $st"
               [[ "$st" == *ready* ]] && break
-              sleep 10
+              sleep 15
             done
           else
             echo "skip_sync=true: reusing existing Private Kaggle Dataset $KAGGLE_DATASET_ID"
