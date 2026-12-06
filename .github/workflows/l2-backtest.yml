@@ -1,0 +1,243 @@
+name: Unified Tokyo L2 Backtest (Google Drive -> Private Kaggle / GitHub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      strategy_dir:
+        description: "Strategy folder name (one folder per strategy)"
+        default: "09_asymmetric_glft_base"
+        required: true
+      entry:
+        description: "Entrypoint script inside strategy_dir"
+        default: "asymmetric_glft.py"
+        required: true
+      symbol:
+        description: "Target symbol (e.g. HYPEUSDC)"
+        default: "HYPEUSDC"
+        required: true
+      last_hours:
+        description: "Trailing sealed hours from Google Drive (0 = all)"
+        default: "48"
+      start_hour:
+        description: "Optional inclusive start YYYYMMDD_HH"
+        default: ""
+      end_hour:
+        description: "Optional inclusive end YYYYMMDD_HH"
+        default: ""
+      strategy_args:
+        description: "Extra CLI args passed to the strategy entrypoint"
+        default: "--tick-size 0.001 --lot-size 0.01 --order-qty 0.16 --gamma 0.0015 --max-units 8.0"
+      engine:
+        description: "Execution backend: kaggle (Private Dataset + Notebook) or github (direct runner)"
+        type: choice
+        default: "kaggle"
+        options:
+          - kaggle
+          - github
+
+permissions:
+  contents: read
+
+concurrency:
+  group: l2-backtest-${{ github.event.inputs.strategy_dir }}-${{ github.event.inputs.symbol }}
+  cancel-in-progress: false
+
+env:
+  DATASET_NAME: tokyo-l2-usdc-npz
+  NOTEBOOK_NAME: kaggle-mm-l2-runner
+  JOB_TIMEOUT_MIN: "300"
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (rclone, zstd, hftbacktest, kaggle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone zstd
+          python -m pip install -q hftbacktest==2.4.4 numba numpy polars kaggle six
+
+      - name: Pull from Google Drive & stream-convert to validated hftbacktest .npz
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$RCLONE_CONF_B64" ]] || { echo "::error::Missing GitHub Secret RCLONE_CONF_B64"; exit 2; }
+          mkdir -p "$RUNNER_TEMP/l2_npz"
+          python -u tools/gdrive_l2_loader.py \
+            --symbols "${{ inputs.symbol }}" \
+            --out-dir "$RUNNER_TEMP/l2_npz" \
+            --last-hours "${{ inputs.last_hours || '48' }}" \
+            --start-hour "${{ inputs.start_hour }}" \
+            --end-hour "${{ inputs.end_hour }}"
+
+      - name: Run directly on GitHub runner (engine=github)
+        if: inputs.engine == 'github'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p backtest_out
+          PYTHONPATH=".:tools:${{ inputs.strategy_dir }}" \
+          python -u "${{ inputs.strategy_dir }}/${{ inputs.entry }}" \
+            --npz-dir "$RUNNER_TEMP/l2_npz/${{ inputs.symbol }}" \
+            --symbol "${{ inputs.symbol }}" \
+            ${{ inputs.strategy_args }} \
+            --out-json backtest_out/report.json | tee backtest_out/run.log
+
+      - name: Configure Kaggle auth (engine=kaggle, token never printed)
+        if: inputs.engine == 'kaggle'
+        env:
+          KAGGLE_SECRET: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$KAGGLE_SECRET" ]] || { echo "::error::Missing GitHub Secret KAGGLE_API_TOKEN"; exit 2; }
+          umask 077
+          mkdir -p ~/.kaggle
+          if [[ "$KAGGLE_SECRET" == \{* ]]; then
+            printf '%s' "$KAGGLE_SECRET" > ~/.kaggle/kaggle.json
+            echo "auth_mode=kaggle.json"
+          else
+            printf '%s' "$KAGGLE_SECRET" > ~/.kaggle/access_token
+            echo "KAGGLE_API_TOKEN=$KAGGLE_SECRET" >> "$GITHUB_ENV"
+            echo "auth_mode=api_token"
+          fi
+
+      - name: Resolve Kaggle owner & sync Private Kaggle Dataset (engine=kaggle)
+        if: inputs.engine == 'kaggle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          kaggle kernels list --mine --csv --page-size 100 > "$RUNNER_TEMP/kernels.csv"
+          kaggle datasets list --mine --csv --page-size 100 > "$RUNNER_TEMP/datasets.csv"
+          python - "$RUNNER_TEMP/kernels.csv" "$RUNNER_TEMP/datasets.csv" > "$RUNNER_TEMP/kaggle.env" <<'PY'
+          import csv, os, sys
+          krows = list(csv.DictReader(open(sys.argv[1], encoding="utf-8")))
+          drows = list(csv.DictReader(open(sys.argv[2], encoding="utf-8")))
+          krefs = [r.get("ref", "").strip("/").removeprefix("code/") for r in krows]
+          krefs = [r for r in krefs if r.count("/") == 1]
+          drefs = [r.get("ref", "").strip("/") for r in drows if r.get("ref", "").count("/") == 1]
+          owners = sorted({r.split("/")[0] for r in (krefs + drefs)})
+          if len(owners) != 1:
+              sys.exit(f"cannot infer unique Kaggle owner: {owners}")
+          owner = owners[0]
+          ds_id = f"{owner}/{os.environ['DATASET_NAME']}"
+          nb_id = f"{owner}/{os.environ['NOTEBOOK_NAME']}"
+          print(f"KAGGLE_OWNER={owner}")
+          print(f"KAGGLE_DATASET_ID={ds_id}")
+          print(f"KAGGLE_DATASET_EXISTS={1 if ds_id in drefs else 0}")
+          print(f"KAGGLE_SLUG={nb_id}")
+          print(f"KAGGLE_NB_EXISTS={1 if nb_id in krefs else 0}")
+          PY
+          cat "$RUNNER_TEMP/kaggle.env" | tee -a "$GITHUB_ENV"
+
+          # Write private dataset metadata (isPrivate=true strictly enforced)
+          cat > "$RUNNER_TEMP/l2_npz/dataset-metadata.json" <<EOF
+          {
+            "title": "Tokyo L2 USDC NPZ (Private)",
+            "id": "$KAGGLE_DATASET_ID",
+            "licenses": [{"name": "CC0-1.0"}],
+            "isPrivate": true
+          }
+          EOF
+          if [[ "$KAGGLE_DATASET_EXISTS" == "1" ]]; then
+            kaggle datasets version -p "$RUNNER_TEMP/l2_npz" -m "Sync ${{ inputs.symbol }} (${GITHUB_SHA:0:8})" --dir-mode zip
+          else
+            kaggle datasets create -p "$RUNNER_TEMP/l2_npz" --dir-mode zip
+          fi
+          # Wait briefly for Kaggle dataset ingestion
+          for i in $(seq 1 20); do
+            st="$(kaggle datasets status "$KAGGLE_DATASET_ID" 2>&1 | tr 'A-Z' 'a-z' || true)"
+            echo "dataset status ($i): $st"
+            [[ "$st" == *ready* ]] && break
+            sleep 10
+          done
+
+      - name: Build, push, and poll Private Kaggle Notebook (engine=kaggle)
+        if: inputs.engine == 'kaggle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$KAGGLE_NB_EXISTS" == "1" ]]; then
+            mkdir -p "$RUNNER_TEMP/old_nb"
+            kaggle kernels pull "$KAGGLE_SLUG" -p "$RUNNER_TEMP/old_nb" -m
+            python - "$RUNNER_TEMP/old_nb/kernel-metadata.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          if m.get("is_private") is not True:
+              sys.exit("existing notebook is not private - refusing")
+          PY
+          fi
+
+          STRAT_ARGS="--npz-dir /kaggle/input/$DATASET_NAME/${{ inputs.symbol }} --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
+          python tools/kaggle_launcher.py \
+            --nb-dir "$RUNNER_TEMP/nb" \
+            --repo . \
+            --strategy-dir "${{ inputs.strategy_dir }}" \
+            --entry "${{ inputs.entry }}" \
+            --kernel-id "$KAGGLE_SLUG" \
+            --dataset-id "$KAGGLE_DATASET_ID" \
+            --git-sha "$GITHUB_SHA" \
+            --strategy-args "$STRAT_ARGS"
+
+          kaggle kernels push -p "$RUNNER_TEMP/nb" 2>&1 | tee "$RUNNER_TEMP/push.txt"
+          grep -qi "successfully pushed" "$RUNNER_TEMP/push.txt"
+          PUSHED_AT=$(date -u +%s)
+
+          deadline=$(( PUSHED_AT + JOB_TIMEOUT_MIN * 60 ))
+          seen_active=0; final=""
+          while (( $(date -u +%s) < deadline )); do
+            s="$(kaggle kernels status "$KAGGLE_SLUG" 2>&1 | tr 'A-Z' 'a-z')"
+            echo "$(date -u +%H:%M:%S) $s"
+            if [[ "$s" == *queued* || "$s" == *running* ]]; then seen_active=1; fi
+            if [[ "$s" == *complete* || "$s" == *error* || "$s" == *cancel* ]]; then
+              if (( seen_active )) || (( $(date -u +%s) - PUSHED_AT > 180 )); then final="$s"; break; fi
+            fi
+            sleep 30
+          done
+          echo "KAGGLE_FINAL=${final:-timeout}" >> "$GITHUB_ENV"
+
+          mkdir -p backtest_out
+          kaggle kernels output "$KAGGLE_SLUG" -p backtest_out 2>&1 | tail -n 20
+          find backtest_out -type f \( -name '*.npz' -o -name '*.zst' -o -name '*.csv' -o -name '*.ipynb' \) -delete
+          [[ "$final" == *complete* ]]
+
+      - name: Secret scan & summary
+        if: always()
+        env:
+          KAGGLE_SECRET: ${{ secrets.KAGGLE_API_TOKEN }}
+          RCLONE_SECRET: ${{ secrets.RCLONE_CONF_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p backtest_out
+          if grep -rIlE 'BEGIN (RSA )?PRIVATE KEY|"private_key"|"refresh_token"' backtest_out >/dev/null 2>&1; then
+            echo "::error::credential material detected in outputs"; rm -rf backtest_out; exit 2
+          fi
+          for sec in "$KAGGLE_SECRET" "$RCLONE_SECRET"; do
+            if [[ -n "$sec" ]] && grep -rIlF "$sec" backtest_out >/dev/null 2>&1; then
+              echo "::error::secret value detected in outputs"; rm -rf backtest_out; exit 2
+            fi
+          done
+          [[ -f backtest_out/job_status.json ]] && cat backtest_out/job_status.json
+          [[ -f backtest_out/run.log ]] && tail -n 80 backtest_out/run.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: l2-bt-${{ inputs.strategy_dir }}-${{ inputs.symbol }}-${{ github.run_id }}
+          path: backtest_out
+          retention-days: 30
+          if-no-files-found: warn
