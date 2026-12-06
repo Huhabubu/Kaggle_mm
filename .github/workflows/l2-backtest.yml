@@ -34,6 +34,10 @@ on:
         options:
           - kaggle
           - github
+      skip_sync:
+        description: "Skip Google Drive pull & reuse existing Private Kaggle Dataset (kaggle engine only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +73,7 @@ jobs:
           python -m pip install -q hftbacktest==2.4.4 numba numpy polars kaggle six
 
       - name: Pull from Google Drive & stream-convert to validated hftbacktest .npz
+        if: ${{ !inputs.skip_sync || inputs.engine != 'kaggle' }}
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         shell: bash
@@ -144,26 +149,28 @@ jobs:
           cat "$RUNNER_TEMP/kaggle.env" | tee -a "$GITHUB_ENV"
           set -a; source "$RUNNER_TEMP/kaggle.env"; set +a
 
-          # Write private dataset metadata (kaggle datasets create without --public is strictly private)
-          cat > "$RUNNER_TEMP/l2_npz/dataset-metadata.json" <<EOF
+          if [[ "${{ inputs.skip_sync }}" != "true" ]]; then
+            cat > "$RUNNER_TEMP/l2_npz/dataset-metadata.json" <<EOF
           {
             "title": "Tokyo L2 USDC NPZ Private",
             "id": "$KAGGLE_DATASET_ID",
             "licenses": [{"name": "CC0-1.0"}]
           }
           EOF
-          if [[ "$KAGGLE_DATASET_EXISTS" == "1" ]]; then
-            kaggle datasets version -p "$RUNNER_TEMP/l2_npz" -m "Sync ${{ inputs.symbol }} (${GITHUB_SHA:0:8})" --dir-mode zip
+            if [[ "$KAGGLE_DATASET_EXISTS" == "1" ]]; then
+              kaggle datasets version -p "$RUNNER_TEMP/l2_npz" -m "Sync ${{ inputs.symbol }} (${GITHUB_SHA:0:8})" --dir-mode zip
+            else
+              kaggle datasets create -p "$RUNNER_TEMP/l2_npz" --dir-mode zip
+            fi
+            for i in $(seq 1 20); do
+              st="$(kaggle datasets status "$KAGGLE_DATASET_ID" 2>&1 | tr 'A-Z' 'a-z' || true)"
+              echo "dataset status ($i): $st"
+              [[ "$st" == *ready* ]] && break
+              sleep 10
+            done
           else
-            kaggle datasets create -p "$RUNNER_TEMP/l2_npz" --dir-mode zip
+            echo "skip_sync=true: reusing existing Private Kaggle Dataset $KAGGLE_DATASET_ID"
           fi
-          # Wait briefly for Kaggle dataset ingestion
-          for i in $(seq 1 20); do
-            st="$(kaggle datasets status "$KAGGLE_DATASET_ID" 2>&1 | tr 'A-Z' 'a-z' || true)"
-            echo "dataset status ($i): $st"
-            [[ "$st" == *ready* ]] && break
-            sleep 10
-          done
 
       - name: Build, push, and poll Private Kaggle Notebook (engine=kaggle)
         if: inputs.engine == 'kaggle'
@@ -181,7 +188,7 @@ jobs:
           PY
           fi
 
-          STRAT_ARGS="--npz-dir /kaggle/input/$DATASET_NAME --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
+          STRAT_ARGS="--npz-dir __DATASET_DIR__ --symbol ${{ inputs.symbol }} ${{ inputs.strategy_args }} --out-json /kaggle/working/report.json"
           python tools/kaggle_launcher.py \
             --nb-dir "$RUNNER_TEMP/nb" \
             --repo . \
