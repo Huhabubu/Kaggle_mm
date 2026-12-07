@@ -96,10 +96,16 @@ def filter_remote_files(
     end_hour: str = "",
     last_hours: int = 0,
 ) -> list[str]:
-    """Filter sorted remote `.tsv.zst` paths by YYYYMMDD_HH bounds or trailing count."""
+    """Filter sorted remote `.tsv.zst` paths by YYYYMMDD_HH[:run_tag] bounds or trailing count."""
+    name_sub = ""
+    if ":" in start_hour:
+        start_hour, name_sub = start_hour.split(":", 1)
     selected = []
     for r in rels:
-        tag = HOUR_RE.search(os.path.basename(r)).group(1)
+        bn = os.path.basename(r)
+        if name_sub and name_sub not in bn:
+            continue
+        tag = HOUR_RE.search(bn).group(1)
         if start_hour and tag < start_hour:
             continue
         if end_hour and tag > end_hour:
