@@ -1,0 +1,442 @@
+"""10_wide_quote_mm: Minimalist Wide-Quote Market Making anchored on USDT Fair Price.
+
+Zero complex fitting:
+  1. Fair price anchor: fair = mid_USDT + EMA_tau(mid_USDC - mid_USDT)
+  2. Quote distances (in bps from fair, strictly clamped <= best_bid / >= best_ask):
+       - Pure zero-skew mode (skew_bp == 0): db_bp = da_bp = base_bp
+       - Safe-floor skew mode (skew_bp > 0):
+           db_bp = max(floor_bp, base_bp + skew_bp * q)
+           da_bp = max(floor_bp, base_bp - skew_bp * q)
+     so exit side never crosses inside safe floor_bp while adding side retreats linearly.
+  3. Hard single-side cap (+/- max_units), GTX Post-Only (0% Maker), reprice deadband.
+"""
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+from numba import njit
+
+try:
+    from hftbacktest import (
+        BUY, GTX, LIMIT, SELL,
+        BacktestAsset, HashMapMarketDepthBacktest, Recorder,
+    )
+    from hftbacktest.stats import LinearAssetRecord
+    from hftbacktest.stats.metrics import (
+        SR, Sortino, Ret, MaxDrawdown, DailyNumberOfTrades,
+        DailyTradingValue, ReturnOverMDD, ReturnOverTrade, MaxPositionValue,
+    )
+    HAS_HBT = True
+except ImportError:
+    BUY, GTX, LIMIT, SELL = 1, 3, 0, -1
+    HAS_HBT = False
+
+
+@njit(cache=False)
+def _bid_level_rank(depth, bb, price_tick, max_scan=400, max_rank=101):
+    if price_tick >= bb:
+        return 1
+    rank = 1
+    stop = price_tick if (bb - price_tick) <= max_scan else (bb - max_scan)
+    for t in range(bb, stop, -1):
+        if depth.bid_qty_at_tick(t) > 0.0:
+            rank += 1
+            if rank >= max_rank:
+                return max_rank
+    return rank
+
+
+@njit(cache=False)
+def _ask_level_rank(depth, ba, price_tick, max_scan=400, max_rank=101):
+    if price_tick <= ba:
+        return 1
+    rank = 1
+    stop = price_tick if (price_tick - ba) <= max_scan else (ba + max_scan)
+    for t in range(ba, stop):
+        if depth.ask_qty_at_tick(t) > 0.0:
+            rank += 1
+            if rank >= max_rank:
+                return max_rank
+    return rank
+
+
+@njit(cache=False)
+def run_wide_quote_hbt(
+    hbt,
+    tick_size,
+    order_qty,
+    base_bp=12.0,
+    skew_bp=0.0,
+    floor_bp=6.0,
+    max_units=8.0,
+    step_ns=100_000_000,
+    warmup_steps=600,          # 60s EMA warmup
+    reprice_ticks=3,
+    recorder=None,
+    record_every=100,          # every 10s
+    rank_sample_every=10,      # every 1s
+    use_ref=True,
+    ref_tick_size=0.001,
+    basis_tau_s=120.0,
+):
+    step_s = step_ns * 1e-9
+    alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
+    ema_basis = np.nan
+
+    rank_hist = np.zeros((2, 102), np.int64)  # [0]=live_bid, [1]=live_ask
+    oid = 1
+    step = 0
+    n_submits = 0
+    n_cancels = 0
+    max_abs_pos = 0.0
+    steps_active = 0
+    steps_cap_long = 0
+    steps_cap_short = 0
+    sum_bid_dist_t = 0.0
+    sum_ask_dist_t = 0.0
+    n_bid_dist = 0
+    n_ask_dist = 0
+
+    while hbt.elapse(step_ns) == 0:
+        hbt.clear_inactive_orders(0)
+        depth = hbt.depth(0)
+        bb = depth.best_bid_tick
+        ba = depth.best_ask_tick
+        if bb <= 0 or ba <= bb or ba >= 1_000_000_000:
+            continue
+
+        raw_mid_px = 0.5 * (bb + ba) * tick_size
+        if use_ref:
+            rdepth = hbt.depth(1)
+            rbb = rdepth.best_bid_tick
+            rba = rdepth.best_ask_tick
+            if rbb <= 0 or rba <= rbb or rba >= 1_000_000_000:
+                continue
+            ref_mid_px = 0.5 * (rbb + rba) * ref_tick_size
+            basis = raw_mid_px - ref_mid_px
+            if not math.isfinite(ema_basis):
+                ema_basis = basis
+            else:
+                ema_basis = (1.0 - alpha_ema) * ema_basis + alpha_ema * basis
+            fair_px = ref_mid_px + ema_basis
+        else:
+            fair_px = raw_mid_px
+
+        step += 1
+        if recorder is not None and record_every > 0 and step % record_every == 0:
+            recorder.record(hbt)
+        if step < warmup_steps:
+            continue
+
+        pos = hbt.position(0)
+        if abs(pos) > max_abs_pos:
+            max_abs_pos = abs(pos)
+        q = pos / order_qty
+        steps_active += 1
+        if q >= max_units - 0.5:
+            steps_cap_long += 1
+        elif q <= -max_units + 0.5:
+            steps_cap_short += 1
+
+        allow_b = q < max_units - 1e-6
+        allow_a = q > -max_units + 1e-6
+
+        if skew_bp > 0.0:
+            db_bp = base_bp + skew_bp * q
+            da_bp = base_bp - skew_bp * q
+            if db_bp < floor_bp:
+                db_bp = floor_bp
+            if da_bp < floor_bp:
+                da_bp = floor_bp
+        else:
+            db_bp = base_bp
+            da_bp = base_bp
+
+        want_b = int(math.floor((fair_px * (1.0 - db_bp * 1e-4)) / tick_size))
+        want_a = int(math.ceil((fair_px * (1.0 + da_bp * 1e-4)) / tick_size))
+        # Strictly outside best_bid / best_ask (never jump inside spread)
+        if want_b > bb:
+            want_b = bb
+        if want_a < ba:
+            want_a = ba
+        if want_b >= want_a:
+            want_b = bb
+            want_a = ba
+
+        if rank_sample_every > 0 and step % rank_sample_every == 0:
+            if allow_b and want_b > 0:
+                rank_hist[0, _bid_level_rank(depth, bb, want_b)] += 1
+                sum_bid_dist_t += float(bb - want_b)
+                n_bid_dist += 1
+            if allow_a and want_a > 0:
+                rank_hist[1, _ask_level_rank(depth, ba, want_a)] += 1
+                sum_ask_dist_t += float(want_a - ba)
+                n_ask_dist += 1
+
+        have_b = False
+        have_a = False
+        vals = hbt.orders(0).values()
+        while vals.has_next():
+            o = vals.get()
+            if o.side == BUY:
+                if allow_b and abs(o.price_tick - want_b) <= reprice_ticks and not have_b:
+                    have_b = True
+                elif o.cancellable:
+                    hbt.cancel(0, o.order_id, False)
+                    n_cancels += 1
+            elif o.side == SELL:
+                if allow_a and abs(o.price_tick - want_a) <= reprice_ticks and not have_a:
+                    have_a = True
+                elif o.cancellable:
+                    hbt.cancel(0, o.order_id, False)
+                    n_cancels += 1
+
+        if allow_b and not have_b and want_b > 0:
+            hbt.submit_buy_order(0, oid, want_b * tick_size, order_qty, GTX, LIMIT, False)
+            oid += 1
+            n_submits += 1
+        if allow_a and not have_a and want_a > 0:
+            hbt.submit_sell_order(0, oid, want_a * tick_size, order_qty, GTX, LIMIT, False)
+            oid += 1
+            n_submits += 1
+
+    if recorder is not None:
+        recorder.record(hbt)
+    st = hbt.state_values(0)
+    end_d = hbt.depth(0)
+    end_mid = 0.5 * (end_d.best_bid_tick + end_d.best_ask_tick) * tick_size
+    equity = st.balance + st.position * end_mid - st.fee
+    cap_long_pct = 100.0 * steps_cap_long / steps_active if steps_active > 0 else 0.0
+    cap_short_pct = 100.0 * steps_cap_short / steps_active if steps_active > 0 else 0.0
+    mean_b_dist = sum_bid_dist_t / n_bid_dist if n_bid_dist > 0 else 0.0
+    mean_a_dist = sum_ask_dist_t / n_ask_dist if n_ask_dist > 0 else 0.0
+    return (
+        equity, st.position, st.trading_value, st.fee, st.num_trades,
+        max_abs_pos, n_submits, n_cancels, cap_long_pct, cap_short_pct,
+        mean_b_dist, mean_a_dist, rank_hist,
+    )
+
+
+def summarize_rank_hist(hist_1d: np.ndarray) -> dict:
+    ranks = np.arange(len(hist_1d), dtype=np.float64)
+    tot = int(np.sum(hist_1d))
+    if tot == 0:
+        return {"count": 0}
+    cdf = np.cumsum(hist_1d) / float(tot)
+    q = lambda p: int(np.searchsorted(cdf, p))
+    return {
+        "count": tot,
+        "mean": round(float(np.sum(ranks * hist_1d) / tot), 2),
+        "p10": q(0.10),
+        "p50": q(0.50),
+        "p90": q(0.90),
+        "rank1_pct": round(float(100.0 * hist_1d[1] / tot), 2),
+    }
+
+
+def _stats_to_dicts(stats_obj) -> list[dict]:
+    rows = []
+    for row in stats_obj.summary().to_dicts():
+        clean = {}
+        for k, v in row.items():
+            if hasattr(v, "isoformat"):
+                clean[k] = v.isoformat()
+            elif isinstance(v, (np.floating, float)):
+                clean[k] = None if not math.isfinite(v) else round(float(v), 6)
+            else:
+                clean[k] = v
+        rows.append(clean)
+    return rows
+
+
+def _downsample_1m(rec) -> dict:
+    import polars as pl
+    df = pl.DataFrame({
+        "ts_ns": rec["timestamp"],
+        "price": rec["price"],
+        "position": rec["position"],
+        "balance": rec["balance"],
+        "fee": rec["fee"],
+    }).with_columns([
+        pl.from_epoch("ts_ns", time_unit="ns").alias("dt"),
+        (pl.col("balance") + pl.col("position") * pl.col("price") - pl.col("fee")).alias("eq"),
+    ]).sort("dt")
+    df_1m = df.group_by_dynamic("dt", every="1m").agg([
+        pl.col("ts_ns").last().alias("ts_ns"),
+        pl.col("price").last().alias("price"),
+        pl.col("position").last().alias("position"),
+        pl.col("eq").last().alias("eq"),
+    ])
+    return {
+        "t_s": [int(x // 1_000_000_000) for x in df_1m["ts_ns"].to_list()],
+        "px": [round(float(x), 4) for x in df_1m["price"].to_list()],
+        "pos": [round(float(x), 4) for x in df_1m["position"].to_list()],
+        "eq": [round(float(x), 4) for x in df_1m["eq"].to_list()],
+    }
+
+
+def run_one(
+    f0, f1, tick_size, lot_size, order_qty,
+    base_bp, skew_bp, floor_bp, max_units,
+    reprice_ticks=3, basis_tau_s=120.0, latency_ns=1_000_000,
+):
+    t0 = time.time()
+    a0 = (
+        BacktestAsset().data(f0).linear_asset(1.0)
+        .constant_order_latency(latency_ns, latency_ns)
+        .risk_adverse_queue_model().no_partial_fill_exchange()
+        .trading_value_fee_model(0.0, 0.0005)
+        .tick_size(tick_size).lot_size(lot_size)
+    )
+    assets = [a0]
+    use_ref = bool(f1)
+    if use_ref:
+        a1 = (
+            BacktestAsset().data(f1).linear_asset(1.0)
+            .constant_order_latency(latency_ns, latency_ns)
+            .risk_adverse_queue_model().no_partial_fill_exchange()
+            .trading_value_fee_model(0.0, 0.0005)
+            .tick_size(tick_size).lot_size(lot_size)
+        )
+        assets.append(a1)
+    hbt = HashMapMarketDepthBacktest(assets)
+    recorder = Recorder(len(assets), 100_000)
+    (
+        equity, pos, trd_val, fee, num_trades, max_abs_pos,
+        submits, cancels, cap_long_pct, cap_short_pct,
+        mean_b_dist, mean_a_dist, rank_hist,
+    ) = run_wide_quote_hbt(
+        hbt, tick_size=tick_size, order_qty=order_qty,
+        base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
+        max_units=max_units, reprice_ticks=reprice_ticks,
+        recorder=recorder.recorder, record_every=100, rank_sample_every=10,
+        use_ref=use_ref, ref_tick_size=tick_size, basis_tau_s=basis_tau_s,
+    )
+    hbt.close()
+    rec = recorder.get(0)
+    metrics = [
+        SR(trading_days_per_year=365),
+        Sortino(trading_days_per_year=365),
+        Ret(),
+        MaxDrawdown(),
+        DailyNumberOfTrades(),
+        DailyTradingValue(),
+        ReturnOverMDD(),
+        ReturnOverTrade(),
+        MaxPositionValue(),
+    ]
+    stats_obj = LinearAssetRecord(rec).resample("5m").stats(metrics)
+    elapsed = round(time.time() - t0, 1)
+    label = f"d={int(base_bp)}bp_skew={skew_bp:g}_fl={floor_bp:g}"
+    res = {
+        "label": label,
+        "base_bp": base_bp,
+        "skew_bp": skew_bp,
+        "floor_bp": floor_bp,
+        "elapsed_s": elapsed,
+        "equity": round(float(equity), 4),
+        "position": round(float(pos), 4),
+        "trading_value": round(float(trd_val), 2),
+        "fee": round(float(fee), 4),
+        "num_trades": int(num_trades),
+        "max_abs_pos": round(float(max_abs_pos), 4),
+        "submits": int(submits),
+        "cancels": int(cancels),
+        "bps_per_turnover": round(1e4 * float(equity) / float(trd_val), 4) if trd_val > 0 else 0.0,
+        "cap_long_pct": round(float(cap_long_pct), 2),
+        "cap_short_pct": round(float(cap_short_pct), 2),
+        "mean_bid_dist_from_bb_ticks": round(float(mean_b_dist), 2),
+        "mean_ask_dist_from_ba_ticks": round(float(mean_a_dist), 2),
+        "level_ranks": {
+            "live_bid": summarize_rank_hist(rank_hist[0]),
+            "live_ask": summarize_rank_hist(rank_hist[1]),
+        },
+        "hftbacktest_stats": _stats_to_dicts(stats_obj),
+        "series_1m": _downsample_1m(rec),
+    }
+    print(
+        f"[{label}] eq={res['equity']:+.2f} USDC ({res['bps_per_turnover']:+.2f} bps) | "
+        f"trades={res['num_trades']} | cap=({res['cap_long_pct']:.1f}%/{res['cap_short_pct']:.1f}%) | "
+        f"rank=({res['level_ranks']['live_bid']['mean']}/{res['level_ranks']['live_ask']['mean']}) | {elapsed}s",
+        flush=True,
+    )
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--npz-dir", type=Path, default=None)
+    ap.add_argument("--symbol", default="HYPEUSDC")
+    ap.add_argument("--ref-symbol", default="HYPEUSDT")
+    ap.add_argument("--tick-size", type=float, default=0.001)
+    ap.add_argument("--lot-size", type=float, default=0.01)
+    ap.add_argument("--order-qty", type=float, default=0.16)
+    ap.add_argument("--max-units", type=float, default=8.0)
+    ap.add_argument("--base-bp", type=float, default=12.0)
+    ap.add_argument("--skew-bp", type=float, default=0.0)
+    ap.add_argument("--floor-bp", type=float, default=6.0)
+    ap.add_argument("--reprice-ticks", type=int, default=3)
+    ap.add_argument("--basis-tau", type=float, default=120.0)
+    ap.add_argument("--sweep", action="store_true", help="Run 5 standard wide-quote scenarios in one pass")
+    ap.add_argument("--out-json", type=Path, default=Path("report.json"))
+    args = ap.parse_args()
+
+    if args.npz_dir is None:
+        print(f"WIDE QUOTE MM OK | HAS_HBT={HAS_HBT}")
+        return
+
+    sym_lo = args.symbol.lower()
+    f0 = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_lo in p.name.lower())
+    f1 = None
+    if args.ref_symbol.strip():
+        ref_lo = args.ref_symbol.strip().lower()
+        f1 = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_lo in p.name.lower())
+    if not f0:
+        raise FileNotFoundError(f"No .npz for {args.symbol} under {args.npz_dir}")
+
+    if args.sweep:
+        scenarios = [
+            (10.0, 0.0, 0.0),
+            (12.0, 0.0, 0.0),
+            (16.0, 0.0, 0.0),
+            (12.0, 2.0, 6.0),
+            (16.0, 2.0, 6.0),
+        ]
+    else:
+        scenarios = [(args.base_bp, args.skew_bp, args.floor_bp)]
+
+    runs = []
+    for base_bp, skew_bp, floor_bp in scenarios:
+        runs.append(run_one(
+            f0, f1, args.tick_size, args.lot_size, args.order_qty,
+            base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
+            max_units=args.max_units, reprice_ticks=args.reprice_ticks,
+            basis_tau_s=args.basis_tau,
+        ))
+
+    report = {
+        "status": "complete",
+        "config": {
+            "symbol": args.symbol.upper(),
+            "ref_symbol": args.ref_symbol.upper() if args.ref_symbol.strip() else "",
+            "num_npz_files": len(f0),
+            "tick_size": args.tick_size,
+            "lot_size": args.lot_size,
+            "order_qty": args.order_qty,
+            "max_units": args.max_units,
+            "reprice_ticks": args.reprice_ticks,
+            "basis_tau_s": args.basis_tau,
+        },
+        "runs": runs,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"WROTE {args.out_json} ({os.path.getsize(args.out_json)} bytes)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
