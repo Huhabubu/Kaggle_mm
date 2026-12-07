@@ -424,6 +424,7 @@ def main():
     ap.add_argument("--min-profit-bp", type=float, default=-1.0, help=">=0 enables separate long/short avg_cost floor")
     ap.add_argument("--sweep", action="store_true", help="Run 5 standard wide-quote scenarios in one pass")
     ap.add_argument("--sweep-ab", action="store_true", help="Run 6 A (one-sided skew) vs B (cost-basis floor) scenarios")
+    ap.add_argument("--sweep-oos", action="store_true", help="Run 4 OOS scenarios: 16bp zero-skew, A2, A3, B3")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
@@ -440,7 +441,15 @@ def main():
     if not f0:
         raise FileNotFoundError(f"No .npz for {args.symbol} under {args.npz_dir}")
 
-    if args.sweep_ab:
+    if args.sweep_oos:
+        # Strict OOS validation (zero parameter retuning): 16bp zero-skew, A2, A3, B3
+        scenarios = [
+            (16.0, 0.0,  0.0, -1.0),  # Baseline: d=16bp zero-skew
+            (16.0, 3.0, 16.0, -1.0),  # A2: d=16bp pure one-sided skew (no lock)
+            (16.0, 3.0, 12.0, -1.0),  # A3: d=16bp mild skew fl=12 (no lock)
+            (16.0, 3.0, 12.0,  2.0),  # B3: A3 + long/short avg_cost +2bp lock
+        ]
+    elif args.sweep_ab:
         # (base_bp, skew_bp, floor_bp, min_profit_bp)
         scenarios = [
             (12.0, 3.0, 12.0, -1.0),  # A1: d=12bp one-sided skew (never lower exit below 12bp)
