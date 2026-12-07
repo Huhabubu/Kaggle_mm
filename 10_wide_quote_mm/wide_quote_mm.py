@@ -82,6 +82,7 @@ def run_wide_quote_hbt(
     use_ref=True,
     ref_tick_size=0.001,
     basis_tau_s=120.0,
+    min_profit_bp=-1.0,        # >=0 enables separate long/short avg_cost protection floor
 ):
     step_s = step_ns * 1e-9
     alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
@@ -100,6 +101,10 @@ def run_wide_quote_hbt(
     sum_ask_dist_t = 0.0
     n_bid_dist = 0
     n_ask_dist = 0
+    prev_pos = 0.0
+    prev_bal = 0.0
+    avg_cost = 0.0
+    cost_lock_steps = 0
 
     while hbt.elapse(step_ns) == 0:
         hbt.clear_inactive_orders(0)
@@ -132,7 +137,24 @@ def run_wide_quote_hbt(
         if step < warmup_steps:
             continue
 
-        pos = hbt.position(0)
+        st_now = hbt.state_values(0)
+        pos = st_now.position
+        bal = st_now.balance
+        dq = pos - prev_pos
+        if abs(dq) > 1e-12:
+            fill_px = -(bal - prev_bal) / dq
+            if fill_px > 0.0 and math.isfinite(fill_px):
+                if abs(prev_pos) <= 1e-12:
+                    avg_cost = fill_px
+                elif prev_pos * dq > 0.0:
+                    avg_cost = (abs(prev_pos) * avg_cost + abs(dq) * fill_px) / abs(pos)
+                else:
+                    if abs(pos) <= 1e-12:
+                        avg_cost = 0.0
+                    elif prev_pos * pos < 0.0:
+                        avg_cost = fill_px
+        prev_pos = pos
+        prev_bal = bal
         if abs(pos) > max_abs_pos:
             max_abs_pos = abs(pos)
         q = pos / order_qty
@@ -158,6 +180,18 @@ def run_wide_quote_hbt(
 
         want_b = int(math.floor((fair_px * (1.0 - db_bp * 1e-4)) / tick_size))
         want_a = int(math.ceil((fair_px * (1.0 + da_bp * 1e-4)) / tick_size))
+        # Optional separate long/short avg_cost floor (prevents selling long below cost / buying short above cost)
+        if min_profit_bp >= 0.0 and avg_cost > 0.0:
+            if pos > 1e-9:
+                min_a_t = int(math.ceil((avg_cost * (1.0 + min_profit_bp * 1e-4)) / tick_size))
+                if want_a < min_a_t:
+                    want_a = min_a_t
+                    cost_lock_steps += 1
+            elif pos < -1e-9:
+                max_b_t = int(math.floor((avg_cost * (1.0 - min_profit_bp * 1e-4)) / tick_size))
+                if want_b > max_b_t:
+                    want_b = max_b_t
+                    cost_lock_steps += 1
         # Strictly outside best_bid / best_ask (never jump inside spread)
         if want_b > bb:
             want_b = bb
@@ -214,10 +248,11 @@ def run_wide_quote_hbt(
     cap_short_pct = 100.0 * steps_cap_short / steps_active if steps_active > 0 else 0.0
     mean_b_dist = sum_bid_dist_t / n_bid_dist if n_bid_dist > 0 else 0.0
     mean_a_dist = sum_ask_dist_t / n_ask_dist if n_ask_dist > 0 else 0.0
+    cost_lock_pct = 100.0 * cost_lock_steps / steps_active if steps_active > 0 else 0.0
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
         max_abs_pos, n_submits, n_cancels, cap_long_pct, cap_short_pct,
-        mean_b_dist, mean_a_dist, rank_hist,
+        mean_b_dist, mean_a_dist, cost_lock_pct, rank_hist,
     )
 
 
@@ -283,6 +318,7 @@ def run_one(
     f0, f1, tick_size, lot_size, order_qty,
     base_bp, skew_bp, floor_bp, max_units,
     reprice_ticks=3, basis_tau_s=120.0, latency_ns=1_000_000,
+    min_profit_bp=-1.0,
 ):
     t0 = time.time()
     a0 = (
@@ -308,13 +344,14 @@ def run_one(
     (
         equity, pos, trd_val, fee, num_trades, max_abs_pos,
         submits, cancels, cap_long_pct, cap_short_pct,
-        mean_b_dist, mean_a_dist, rank_hist,
+        mean_b_dist, mean_a_dist, cost_lock_pct, rank_hist,
     ) = run_wide_quote_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty,
         base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
         max_units=max_units, reprice_ticks=reprice_ticks,
         recorder=recorder.recorder, record_every=100, rank_sample_every=10,
         use_ref=use_ref, ref_tick_size=tick_size, basis_tau_s=basis_tau_s,
+        min_profit_bp=min_profit_bp,
     )
     hbt.close()
     rec = recorder.get(0)
@@ -331,12 +368,15 @@ def run_one(
     ]
     stats_obj = LinearAssetRecord(rec).resample("5m").stats(metrics)
     elapsed = round(time.time() - t0, 1)
-    label = f"d={int(base_bp)}bp_skew={skew_bp:g}_fl={floor_bp:g}"
+    cf_tag = f"_cf={min_profit_bp:g}" if min_profit_bp >= 0.0 else ""
+    label = f"d={int(base_bp)}bp_skew={skew_bp:g}_fl={floor_bp:g}{cf_tag}"
     res = {
         "label": label,
         "base_bp": base_bp,
         "skew_bp": skew_bp,
         "floor_bp": floor_bp,
+        "min_profit_bp": min_profit_bp,
+        "cost_lock_pct": round(float(cost_lock_pct), 2),
         "elapsed_s": elapsed,
         "equity": round(float(equity), 4),
         "position": round(float(pos), 4),
@@ -381,7 +421,9 @@ def main():
     ap.add_argument("--floor-bp", type=float, default=6.0)
     ap.add_argument("--reprice-ticks", type=int, default=3)
     ap.add_argument("--basis-tau", type=float, default=120.0)
+    ap.add_argument("--min-profit-bp", type=float, default=-1.0, help=">=0 enables separate long/short avg_cost floor")
     ap.add_argument("--sweep", action="store_true", help="Run 5 standard wide-quote scenarios in one pass")
+    ap.add_argument("--sweep-ab", action="store_true", help="Run 6 A (one-sided skew) vs B (cost-basis floor) scenarios")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
@@ -398,24 +440,34 @@ def main():
     if not f0:
         raise FileNotFoundError(f"No .npz for {args.symbol} under {args.npz_dir}")
 
-    if args.sweep:
+    if args.sweep_ab:
+        # (base_bp, skew_bp, floor_bp, min_profit_bp)
         scenarios = [
-            (10.0, 0.0, 0.0),
-            (12.0, 0.0, 0.0),
-            (16.0, 0.0, 0.0),
-            (12.0, 2.0, 6.0),
-            (16.0, 2.0, 6.0),
+            (12.0, 3.0, 12.0, -1.0),  # A1: d=12bp one-sided skew (never lower exit below 12bp)
+            (16.0, 3.0, 16.0, -1.0),  # A2: d=16bp one-sided skew (never lower exit below 16bp)
+            (16.0, 3.0, 12.0, -1.0),  # A3: d=16bp mild skew (exit floor 12bp)
+            (12.0, 2.0,  6.0,  2.0),  # B1: d=12bp fl=6 sk=2 + long/short avg_cost +2bp floor
+            (16.0, 2.0,  6.0,  2.0),  # B2: d=16bp fl=6 sk=2 + long/short avg_cost +2bp floor
+            (16.0, 3.0, 12.0,  2.0),  # B3: A3 + long/short avg_cost +2bp floor
+        ]
+    elif args.sweep:
+        scenarios = [
+            (10.0, 0.0, 0.0, -1.0),
+            (12.0, 0.0, 0.0, -1.0),
+            (16.0, 0.0, 0.0, -1.0),
+            (12.0, 2.0, 6.0, -1.0),
+            (16.0, 2.0, 6.0, -1.0),
         ]
     else:
-        scenarios = [(args.base_bp, args.skew_bp, args.floor_bp)]
+        scenarios = [(args.base_bp, args.skew_bp, args.floor_bp, args.min_profit_bp)]
 
     runs = []
-    for base_bp, skew_bp, floor_bp in scenarios:
+    for base_bp, skew_bp, floor_bp, mp_bp in scenarios:
         runs.append(run_one(
             f0, f1, args.tick_size, args.lot_size, args.order_qty,
             base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
             max_units=args.max_units, reprice_ticks=args.reprice_ticks,
-            basis_tau_s=args.basis_tau,
+            basis_tau_s=args.basis_tau, min_profit_bp=mp_bp,
         ))
 
     report = {
