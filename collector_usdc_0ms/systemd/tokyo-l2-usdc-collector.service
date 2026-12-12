@@ -1,0 +1,24 @@
+[Unit]
+Description=AWS Tokyo Az4 Binance USDS-M 15-Pair (USDT+USDC) Dual-Active L2 Collector
+After=network-online.target chronyd.service
+Wants=network-online.target chronyd.service
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/tokyo_l2_usdc/repo
+EnvironmentFile=/etc/tokyo_l2_usdc/live.env
+Environment=RUST_LOG=info
+ExecStart=/opt/tokyo_l2_usdc/repo/collector/target/release/tokyo-l2-collector collect --config /etc/tokyo_l2_usdc/config.json --run-id ${TOKYO_L2_RUN_ID}
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=60
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+

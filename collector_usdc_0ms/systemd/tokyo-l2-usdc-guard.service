@@ -1,0 +1,7 @@
+[Unit]
+Description=Tokyo L2 USDC+USDT Lightweight Health & Disk Fuse Guard
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tokyo_l2_usdc/health_guard.sh
+

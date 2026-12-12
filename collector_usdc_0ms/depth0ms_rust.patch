@@ -1,0 +1,126 @@
+diff --git a/collector/src/causal_selector.rs b/collector/src/causal_selector.rs
+index 0462789..48bd075 100644
+--- a/collector/src/causal_selector.rs
++++ b/collector/src/causal_selector.rs
+@@ -327,7 +327,7 @@ impl CausalSelector {
+ 
+     fn depth_channel_name(&self) -> &'static str {
+         match self.endpoint {
+-            EndpointKind::BinancePublic => "depth@100ms",
++            EndpointKind::BinancePublic => "depth@0ms",
+             EndpointKind::GatePublic => "futures.obu",
+             EndpointKind::BybitPublic => "orderbook.50",
+             EndpointKind::BitgetPublic => "books50",
+diff --git a/collector/src/config.rs b/collector/src/config.rs
+index 07bff32..53d9d78 100644
+--- a/collector/src/config.rs
++++ b/collector/src/config.rs
+@@ -191,14 +191,12 @@ impl CollectorConfig {
+             if b.public_channels.iter().any(|c| c.contains("aggTrade")) {
+                 errs.push("binance_futures: aggTrade MUST NOT be placed on /public/stream".to_string());
+             }
+-            if b.public_channels.iter().any(|c| c.contains("depth@0ms")) {
+-                errs.push("binance_futures: depth@0ms is disallowed by v1.4 channel simplification; use depth@100ms".to_string());
+-            }
++            // depth@0ms enabled for HFT collection
+             if !b.public_channels.iter().any(|c| c == "bookTicker") {
+                 errs.push("binance_futures.public_channels must include bookTicker".to_string());
+             }
+-            if !b.public_channels.iter().any(|c| c == "depth@100ms") {
+-                errs.push("binance_futures.public_channels must include depth@100ms".to_string());
++            if !b.public_channels.iter().any(|c| c == "depth@0ms" || c == "depth@100ms") {
++                errs.push("binance_futures.public_channels must include depth@0ms or depth@100ms".to_string());
+             }
+             if !b.market_channels.iter().any(|c| c == "aggTrade") {
+                 errs.push("binance_futures.market_channels must include aggTrade".to_string());
+diff --git a/collector/src/live.rs b/collector/src/live.rs
+index d7423f9..022da11 100644
+--- a/collector/src/live.rs
++++ b/collector/src/live.rs
+@@ -164,7 +164,7 @@ async fn send_lifecycle_event(
+ fn classify_stream_category(channel: &str) -> &'static str {
+     match channel {
+         "bookTicker" | "orderbook.1" | "books1" | "futures.book_ticker" => "continuous_quote",
+-        "depth@100ms" | "orderbook.50" | "books50" | "futures.obu" | "futures.obu.50" => "depth",
++        "depth@0ms" | "depth@100ms" | "orderbook.50" | "books50" | "futures.obu" | "futures.obu.50" => "depth",
+         "aggTrade" | "publicTrade" | "futures.trades" => "event_trade",
+         _ => "other",
+     }
+@@ -465,7 +465,7 @@ impl StreamActivity {
+                     (false, "none")
+                 };
+ 
+-                let depth_state = if channel == "depth@100ms" {
++                let depth_state = if channel == "depth@0ms" || channel == "depth@100ms" {
+                     sel.and_then(|s| s.symbol_depth_state(s.primary(), symbol))
+                         .map(|st| format!("{:?}", st))
+                 } else {
+@@ -1363,7 +1363,7 @@ fn process_engine_event(
+                             sel_out.snapshot_bridge_ok
+                         {
+                             info!(
+-                                "Binance depth snapshot recovered conn={} epoch={} symbol={} channel=depth@100ms lastUpdateId={} bridged_deltas={} symbol_live={} conn_state={:?}",
++                                "Binance depth snapshot recovered conn={} epoch={} symbol={} channel=depth@0ms lastUpdateId={} bridged_deltas={} symbol_live={} conn_state={:?}",
+                                 c.as_str(),
+                                 ep_num,
+                                 sym,
+diff --git a/collector/src/protocol/binance.rs b/collector/src/protocol/binance.rs
+index 37b9c8a..2e08a58 100644
+--- a/collector/src/protocol/binance.rs
++++ b/collector/src/protocol/binance.rs
+@@ -3,7 +3,7 @@ use crate::types::{ConnId, ConnState, EndpointKind, RawFrame};
+ use serde_json::Value;
+ use std::collections::{HashMap, HashSet, VecDeque};
+ 
+-pub const DEFAULT_MAX_DEPTH_BUFFER_LEN: usize = 4096;
++pub const DEFAULT_MAX_DEPTH_BUFFER_LEN: usize = 16384;
+ 
+ #[derive(Debug, Clone)]
+ struct DepthSymbolState {
+@@ -98,13 +98,13 @@ impl BinanceValidator {
+         }
+     }
+ 
+-    /// Build combined stream URL for Binance /public/stream (bookTicker + depth@100ms).
++    /// Build combined stream URL for Binance /public/stream (bookTicker + depth@0ms).
+     pub fn build_public_stream_url(base_url: &str, symbols: &[String]) -> String {
+         let mut streams = Vec::with_capacity(symbols.len() * 2);
+         for s in symbols {
+             let low = s.to_lowercase();
+             streams.push(format!("{}@bookTicker", low));
+-            streams.push(format!("{}@depth@100ms", low));
++            streams.push(format!("{}@depth@0ms", low));
+         }
+         format!(
+             "{}?streams={}",
+@@ -237,7 +237,7 @@ impl BinanceValidator {
+                         self.refresh_overall_invalid();
+                         return FrameVerdict::AcceptData {
+                             symbol: sym,
+-                            channel: "depth@100ms".to_string(),
++                            channel: "depth@0ms".to_string(),
+                             is_anchor_reset: true,
+                             diagnostic: None,
+                         };
+@@ -295,7 +295,7 @@ impl BinanceValidator {
+                     st.prev_u = Some(last_u);
+                     FrameVerdict::AcceptData {
+                         symbol: sym,
+-                        channel: "depth@100ms".to_string(),
++                        channel: "depth@0ms".to_string(),
+                         is_anchor_reset: false,
+                         diagnostic: None,
+                     }
+diff --git a/collector/src/protocol/mod.rs b/collector/src/protocol/mod.rs
+index 42c0584..bf5e4c1 100644
+--- a/collector/src/protocol/mod.rs
++++ b/collector/src/protocol/mod.rs
+@@ -120,7 +120,7 @@ pub trait ProtocolValidator: Send {
+ pub fn is_depth_channel(endpoint: EndpointKind, channel: &str) -> bool {
+     matches!(
+         (endpoint, channel),
+-        (EndpointKind::BinancePublic, "depth@100ms")
++        (EndpointKind::BinancePublic, "depth@0ms" | "depth@100ms")
+             | (EndpointKind::GatePublic, "futures.obu")
+             | (EndpointKind::BybitPublic, "orderbook.50")
+             | (EndpointKind::BitgetPublic, "books50")

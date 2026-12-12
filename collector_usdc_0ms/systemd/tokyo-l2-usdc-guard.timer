@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Tokyo L2 Disk Fuse & Chrony Health Guard every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=tokyo-l2-usdc-guard.service
+
+[Install]
+WantedBy=timers.target
+

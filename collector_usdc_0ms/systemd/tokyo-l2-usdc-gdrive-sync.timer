@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly Google Drive Verified Archive Sync (at :07 past each hour)
+
+[Timer]
+OnCalendar=*:07:00
+RandomizedDelaySec=30
+Persistent=true
+Unit=tokyo-l2-usdc-gdrive-sync.service
+
+[Install]
+WantedBy=timers.target
+

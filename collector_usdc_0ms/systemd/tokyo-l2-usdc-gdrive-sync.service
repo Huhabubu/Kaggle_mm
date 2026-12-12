@@ -1,0 +1,14 @@
+[Unit]
+Description=Tokyo L2 USDC+USDT Verified Google Drive Archive Sync (3h Local Retention)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ec2-user
+Group=ec2-user
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 /opt/tokyo_l2_usdc/gdrive_sync.py --prune-hours 3 --bwlimit 40M
+StandardOutput=journal
+StandardError=journal
+
