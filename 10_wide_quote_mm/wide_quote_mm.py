@@ -671,11 +671,87 @@ def main():
     ap.add_argument("--sweep-oos", action="store_true", help="Run 4 OOS scenarios: 16bp zero-skew, A2, A3, B3")
     ap.add_argument("--sweep-v2", action="store_true", help="Run 6 Upgrade-2 scenarios: adaptive vol + cost-lock safety valve")
     ap.add_argument("--sweep-radar", action="store_true", help="Run 6 causal Online Virtual-Table-2 dynamic toxic-zone radar scenarios")
+    ap.add_argument("--sweep-r6-multi", action="store_true", help="Run exact R6 across comma-separated USDC/USDT pairs normalized to $10/order")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
     if args.npz_dir is None:
         print(f"WIDE QUOTE MM OK | HAS_HBT={HAS_HBT}")
+        return
+
+    PAIR_SPECS = {
+        "ENAUSDC":      (1e-5, 1.0),
+        "AAVEUSDC":     (0.01, 0.1),
+        "BCHUSDC":      (0.01, 0.001),
+        "TIAUSDC":      (1e-4, 1.0),
+        "HBARUSDC":     (1e-5, 1.0),
+        "ORDIUSDC":     (0.001, 0.1),
+        "PENGUUSDC":    (1e-6, 1.0),
+        "1000PEPEUSDC": (1e-7, 1.0),
+        "HYPEUSDC":     (0.001, 0.01),
+        "CRVUSDC":      (1e-4, 0.1),
+        "ETHFIUSDC":    (1e-4, 0.1),
+        "TRXUSDC":      (1e-5, 1.0),
+        "WLFIUSDC":     (1e-6, 1.0),
+        "BIOUSDC":      (1e-5, 1.0),
+    }
+
+    if args.sweep_r6_multi:
+        sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
+        ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
+        runs = []
+        for idx, sym_u in enumerate(sym_list):
+            ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
+            f0_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_u.lower() in p.name.lower())
+            f1_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_u.lower() in p.name.lower()) if ref_u else None
+            if not f0_s:
+                raise FileNotFoundError(f"No .npz for {sym_u} under {args.npz_dir}")
+            t_sz, l_sz = PAIR_SPECS.get(sym_u, (args.tick_size, args.lot_size))
+            arr0 = np.load(f0_s[0])["data"]
+            valid_px = arr0["px"][arr0["px"] > 0.0]
+            first_px = float(valid_px[0]) if len(valid_px) > 0 else 1.0
+            raw_qty = 10.0 / first_px
+            o_qty = max(l_sz, round(round(raw_qty / l_sz) * l_sz, 8))
+            rp_t = max(1, int(round(0.5e-4 * first_px / t_sz)))
+            print(
+                f"=== R6 MULTI [{sym_u} / {ref_u}] files={len(f0_s)}/{len(f1_s) if f1_s else 0} "
+                f"px0={first_px:.6g} tick={t_sz:g} lot={l_sz:g} qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t ===",
+                flush=True,
+            )
+            r_one = run_one(
+                f0_s, f1_s, t_sz, l_sz, o_qty,
+                base_bp=16.0, skew_bp=0.5, floor_bp=16.0,
+                max_units=args.max_units, reprice_ticks=rp_t,
+                basis_tau_s=args.basis_tau, min_profit_bp=2.0,
+                floor_ratio=1.0,
+                lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
+                radar_on=False,
+                custom_label=f"R6_{sym_u}",
+            )
+            r_one["symbol"] = sym_u
+            r_one["ref_symbol"] = ref_u
+            r_one["tick_size"] = t_sz
+            r_one["lot_size"] = l_sz
+            r_one["order_qty"] = o_qty
+            r_one["first_px"] = round(first_px, 6)
+            r_one["reprice_ticks"] = rp_t
+            r_one["num_npz_files"] = len(f0_s)
+            runs.append(r_one)
+        report = {
+            "status": "complete",
+            "mode": "sweep_r6_multi",
+            "config": {
+                "symbols": sym_list,
+                "ref_symbols": ref_list,
+                "max_units": args.max_units,
+                "basis_tau_s": args.basis_tau,
+                "r6_params": {"base_bp": 16.0, "floor_bp": 16.0, "skew_bp": 0.5, "min_profit_bp": 2.0, "decay_s": 1800.0, "max_hold_s": 14400.0, "mae_bp": 200.0},
+            },
+            "runs": runs,
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"WROTE {args.out_json} ({os.path.getsize(args.out_json)} bytes)", flush=True)
         return
 
     sym_lo = args.symbol.lower()
