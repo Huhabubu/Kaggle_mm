@@ -791,6 +791,7 @@ def _cli():
     ap.add_argument("--warmup-steps", type=int, default=6000, help="Warmup before starting refits (100ms steps)")
     ap.add_argument("--equal-weight", action="store_true", help="Use equal-weight OLS (w=1) instead of WLS (w=c_j)")
     ap.add_argument("--sweep-fit-ab", action="store_true", help="Run pure-GLFT A/B (10m WLS vs 2h OLS across gamma_usdc) on comma-separated symbols")
+    ap.add_argument("--sweep-touch-ab", action="store_true", help="Single-factor test on frozen B1 (2h OLS, g=1): C1 no-inside vs C2 quote-from-touch")
     ap.add_argument("--maker-fee", type=float, default=0.0)
     ap.add_argument("--taker-fee", type=float, default=0.0005)
     ap.add_argument("--latency-ms", type=float, default=1.0)
@@ -817,7 +818,7 @@ def _cli():
         print(f"SLIM ASYMMETRIC GLFT OK | HAS_HBT={HAS_HBT} | HYPE q=0: db={hb2:.2f}t, da={ha2:.2f}t")
         return
 
-    if args.sweep_fit_ab:
+    if args.sweep_fit_ab or args.sweep_touch_ab:
         import time
         LOT_SPECS = {
             "1000PEPEUSDC": 1.0, "ETHFIUSDC": 0.1, "CRVUSDC": 0.1,
@@ -828,14 +829,19 @@ def _cli():
         }
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
         ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
-        # 4 strictly controlled pure-GLFT arms (NO quote-from-touch, NO deadband, NO outer floor):
-        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc)
-        arms = [
-            ("A_10m_WLS_g10",  6000,  6000, False, 10.0),
-            ("B1_2h_OLS_g1",  72000,  6000, True,   1.0),
-            ("B2_2h_OLS_g5",  72000,  6000, True,   5.0),
-            ("B3_2h_OLS_g10", 72000,  6000, True,  10.0),
-        ]
+        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc, allow_inside, quote_from_touch)
+        if args.sweep_touch_ab:
+            arms = [
+                ("C1_no_inside",       72000, 6000, True, 1.0, False, False),
+                ("C2_quote_from_touch", 72000, 6000, True, 1.0, False, True),
+            ]
+        else:
+            arms = [
+                ("A_10m_WLS_g10",  6000,  6000, False, 10.0, not args.no_inside, args.quote_from_touch),
+                ("B1_2h_OLS_g1",  72000,  6000, True,   1.0, not args.no_inside, args.quote_from_touch),
+                ("B2_2h_OLS_g5",  72000,  6000, True,   5.0, not args.no_inside, args.quote_from_touch),
+                ("B3_2h_OLS_g10", 72000,  6000, True,  10.0, not args.no_inside, args.quote_from_touch),
+            ]
         all_runs = []
         for idx, sym_u in enumerate(sym_list):
             ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
@@ -860,7 +866,7 @@ def _cli():
                 f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t (0.5bp) ===",
                 flush=True,
             )
-            for arm_name, w_steps, wu_steps, eq_w, g_usdc in arms:
+            for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch in arms:
                 t0 = time.time()
                 g_tick = float(gamma_from_usdc(g_usdc, notional, t_sz, first_px))
                 res = run_backtest_from_npz(
@@ -869,11 +875,11 @@ def _cli():
                     grid_ticks=grid_t, max_bins=100,
                     maker_fee=args.maker_fee, taker_fee=args.taker_fee,
                     latency_ns=int(args.latency_ms * 1_000_000),
-                    allow_inside=not args.no_inside,
+                    allow_inside=allow_in,
                     resample=args.resample,
                     ref_npz_paths=f1, ref_tick_size=r_t_sz, ref_lot_size=l_sz,
                     basis_tau_s=args.basis_tau, step_ms=args.step_ms,
-                    quote_from_touch=args.quote_from_touch, reprice_ticks=args.reprice_ticks,
+                    quote_from_touch=q_touch, reprice_ticks=args.reprice_ticks,
                     window_steps=w_steps, warmup_steps=wu_steps, equal_weight=eq_w,
                 )
                 stats_obj = res.pop("stats", None)
@@ -887,6 +893,8 @@ def _cli():
                     "window_min": round(w_steps * 0.1 / 60.0, 1),
                     "equal_weight": eq_w,
                     "gamma_usdc": g_usdc,
+                    "allow_inside": allow_in,
+                    "quote_from_touch": q_touch,
                     "gamma_tick": round(g_tick, 8),
                     "tick_size": t_sz,
                     "tick_bp": round(tick_bp, 3),
