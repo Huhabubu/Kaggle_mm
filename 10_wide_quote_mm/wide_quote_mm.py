@@ -25,6 +25,7 @@ try:
         BUY, GTX, LIMIT, SELL,
         BacktestAsset, HashMapMarketDepthBacktest, Recorder,
     )
+    from hftbacktest.types import BUY_EVENT
     from hftbacktest.stats import LinearAssetRecord
     from hftbacktest.stats.metrics import (
         SR, Sortino, Ret, MaxDrawdown, DailyNumberOfTrades,
@@ -33,6 +34,7 @@ try:
     HAS_HBT = True
 except ImportError:
     BUY, GTX, LIMIT, SELL = 1, 3, 0, -1
+    BUY_EVENT = 1 << 29
     HAS_HBT = False
 
 
@@ -91,6 +93,12 @@ def run_wide_quote_hbt(
     lock_decay_start_s=0.0,    # >0 starts decaying min_profit_bp toward 0 after this hold duration
     lock_max_hold_s=0.0,       # >0 releases cost lock after this hold duration (prevents 49h traps)
     lock_mae_bp=0.0,           # >0 releases cost lock if adverse excursion >= lock_mae_bp
+    radar_on=False,            # True enables causal Online Virtual-Table-2 dynamic toxic-zone radar
+    radar_horizon_s=60.0,      # Markout settlement horizon (seconds, strictly causal)
+    radar_win=20,              # Rolling window size (settled virtual fills per grid level)
+    radar_min_n=5,             # Minimum settled fills before trusting a level
+    radar_thresh_bp=2.0,       # Minimum rolling Net Markout (bps) to classify level as safe
+    radar_eval_every=600,      # Re-evaluate chosen boundary every 60s (600 * 100ms)
 ):
     step_s = step_ns * 1e-9
     alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
@@ -123,6 +131,33 @@ def run_wide_quote_hbt(
     ewma_var_1m = init_sig * init_sig
     sum_eff_base_bp = 0.0
     sum_sigma_1m = 0.0
+    # Causal Online Virtual-Table-2 Radar state (7 fixed candidate distances in bps)
+    K_RADAR = 7
+    probe_grid = np.array([8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0], dtype=np.float64)
+    v_bid_px = np.zeros(K_RADAR, dtype=np.float64)
+    v_ask_px = np.zeros(K_RADAR, dtype=np.float64)
+    v_have = False
+    PEND_CAP = 2048  # power of 2
+    PEND_MASK = PEND_CAP - 1
+    p_settle = np.zeros((K_RADAR, PEND_CAP), dtype=np.int64)
+    p_side = np.zeros((K_RADAR, PEND_CAP), dtype=np.int8)
+    p_fill_px = np.zeros((K_RADAR, PEND_CAP), dtype=np.float64)
+    p_fair_px = np.zeros((K_RADAR, PEND_CAP), dtype=np.float64)
+    p_head = np.zeros(K_RADAR, dtype=np.int64)
+    p_tail = np.zeros(K_RADAR, dtype=np.int64)
+    WIN_CAP = 64
+    r_win = radar_win if radar_win <= WIN_CAP else WIN_CAP
+    mo_buf = np.zeros((K_RADAR, WIN_CAP), dtype=np.float64)
+    mo_cnt = np.zeros(K_RADAR, dtype=np.int64)
+    mo_idx = np.zeros(K_RADAR, dtype=np.int64)
+    horizon_steps = int(round(radar_horizon_s / step_s)) if radar_horizon_s > 0.0 else 600
+    radar_chosen_bp = base_bp
+    radar_chosen_k = 4  # default index for 16.0bp
+    radar_dist_steps = np.zeros(K_RADAR, dtype=np.int64)
+    # 1-minute eff_base_bp trajectory (max 20000 mins ~ 13.8 days)
+    EFF_CAP = 20000
+    eff_1m_buf = np.zeros(EFF_CAP, dtype=np.float64)
+    eff_1m_n = 0
 
     while hbt.elapse(step_ns) == 0:
         hbt.clear_inactive_orders(0)
@@ -130,6 +165,8 @@ def run_wide_quote_hbt(
         bb = depth.best_bid_tick
         ba = depth.best_ask_tick
         if bb <= 0 or ba <= bb or ba >= 1_000_000_000:
+            if radar_on:
+                hbt.clear_last_trades(0)
             continue
 
         raw_mid_px = 0.5 * (bb + ba) * tick_size
@@ -138,6 +175,8 @@ def run_wide_quote_hbt(
             rbb = rdepth.best_bid_tick
             rba = rdepth.best_ask_tick
             if rbb <= 0 or rba <= rbb or rba >= 1_000_000_000:
+                if radar_on:
+                    hbt.clear_last_trades(0)
                 continue
             ref_mid_px = 0.5 * (rbb + rba) * ref_tick_size
             basis = raw_mid_px - ref_mid_px
@@ -156,6 +195,104 @@ def run_wide_quote_hbt(
                 var_1m_sample = (60.0 / vol_dt_s) * r_bp * r_bp
                 ewma_var_1m = (1.0 - alpha_vol) * ewma_var_1m + alpha_vol * var_1m_sample
             prev_vol_px = fair_px
+        if radar_on:
+            # A. Detect virtual fills from trades in the elapsed 100ms against PREVIOUS step's virtual quotes
+            if v_have:
+                max_buy_px = -1.0
+                min_sell_px = 1e30
+                trds = hbt.last_trades(0)
+                for ti in range(len(trds)):
+                    tr = trds[ti]
+                    if (tr.ev & BUY_EVENT) == BUY_EVENT:
+                        if tr.px > max_buy_px:
+                            max_buy_px = tr.px
+                    else:
+                        if tr.px < min_sell_px:
+                            min_sell_px = tr.px
+                if min_sell_px < 1e29 or max_buy_px > 0.0:
+                    for k in range(K_RADAR):
+                        if min_sell_px < v_bid_px[k] and v_bid_px[k] > 0.0:
+                            if p_tail[k] - p_head[k] < PEND_CAP:
+                                slot = p_tail[k] & PEND_MASK
+                                p_settle[k, slot] = step + horizon_steps
+                                p_side[k, slot] = 1
+                                p_fill_px[k, slot] = v_bid_px[k]
+                                p_fair_px[k, slot] = fair_px
+                                p_tail[k] += 1
+                        if max_buy_px > v_ask_px[k] and v_ask_px[k] > 0.0:
+                            if p_tail[k] - p_head[k] < PEND_CAP:
+                                slot = p_tail[k] & PEND_MASK
+                                p_settle[k, slot] = step + horizon_steps
+                                p_side[k, slot] = -1
+                                p_fill_px[k, slot] = v_ask_px[k]
+                                p_fair_px[k, slot] = fair_px
+                                p_tail[k] += 1
+            hbt.clear_last_trades(0)
+
+            # B. Settle any virtual fills whose 60s horizon has now elapsed (100% causal)
+            for k in range(K_RADAR):
+                while p_head[k] < p_tail[k]:
+                    slot = p_head[k] & PEND_MASK
+                    if p_settle[k, slot] > step:
+                        break
+                    ep = p_fair_px[k, slot]
+                    fp = p_fill_px[k, slot]
+                    if ep > 0.0:
+                        if p_side[k, slot] == 1:
+                            mo_bp = (fair_px - fp) / ep * 1e4
+                        else:
+                            mo_bp = (fp - fair_px) / ep * 1e4
+                        wslot = mo_idx[k]
+                        mo_buf[k, wslot] = mo_bp
+                        mo_idx[k] = (wslot + 1) % r_win
+                        mo_cnt[k] += 1
+                    p_head[k] += 1
+
+            # C. Refresh virtual quotes for next 100ms step
+            for k in range(K_RADAR):
+                d_bp = probe_grid[k]
+                vb_t = int(math.floor((fair_px * (1.0 - d_bp * 1e-4)) / tick_size))
+                va_t = int(math.ceil((fair_px * (1.0 + d_bp * 1e-4)) / tick_size))
+                if vb_t > bb:
+                    vb_t = bb
+                if va_t < ba:
+                    va_t = ba
+                v_bid_px[k] = vb_t * tick_size
+                v_ask_px[k] = va_t * tick_size
+            v_have = True
+
+            # D. Periodically update chosen dynamic toxic boundary (every 60s)
+            if radar_eval_every > 0 and step % radar_eval_every == 0:
+                picked_k = -1
+                # First pass: pick tightest level that has proven rolling Markout >= threshold
+                for k in range(K_RADAR):
+                    n_k = mo_cnt[k] if mo_cnt[k] < r_win else r_win
+                    if n_k >= radar_min_n:
+                        s_mo = 0.0
+                        for j in range(n_k):
+                            s_mo += mo_buf[k, j]
+                        if (s_mo / n_k) >= radar_thresh_bp:
+                            picked_k = k
+                            break
+                if picked_k < 0:
+                    # No level proven safe yet: stay at default (>= base_bp) that is not proven toxic, else widest
+                    picked_k = K_RADAR - 1
+                    for k in range(K_RADAR):
+                        if probe_grid[k] < base_bp - 1e-9:
+                            continue
+                        n_k = mo_cnt[k] if mo_cnt[k] < r_win else r_win
+                        if n_k < radar_min_n:
+                            picked_k = k
+                            break
+                        s_mo = 0.0
+                        for j in range(n_k):
+                            s_mo += mo_buf[k, j]
+                        if (s_mo / n_k) >= radar_thresh_bp:
+                            picked_k = k
+                            break
+                radar_chosen_k = picked_k
+                radar_chosen_bp = probe_grid[picked_k]
+
         if recorder is not None and record_every > 0 and step % record_every == 0:
             recorder.record(hbt)
         if step < warmup_steps:
@@ -195,7 +332,10 @@ def run_wide_quote_hbt(
         allow_a = q > -max_units + 1e-6
 
         sigma_1m = math.sqrt(ewma_var_1m) if ewma_var_1m > 0.0 else 0.0
-        if vol_k > 0.0:
+        if radar_on:
+            eff_base_bp = radar_chosen_bp
+            radar_dist_steps[radar_chosen_k] += 1
+        elif vol_k > 0.0:
             eff_base_bp = vol_k * sigma_1m
             if eff_base_bp < min_bp:
                 eff_base_bp = min_bp
@@ -206,6 +346,9 @@ def run_wide_quote_hbt(
         eff_floor_bp = (eff_base_bp * floor_ratio) if floor_ratio > 0.0 else floor_bp
         sum_eff_base_bp += eff_base_bp
         sum_sigma_1m += sigma_1m
+        if step % 600 == 0 and eff_1m_n < EFF_CAP:
+            eff_1m_buf[eff_1m_n] = eff_base_bp
+            eff_1m_n += 1
 
         if skew_bp > 0.0:
             db_bp = eff_base_bp + skew_bp * q
@@ -308,11 +451,20 @@ def run_wide_quote_hbt(
     valve_unlock_pct = 100.0 * valve_unlock_steps / steps_active if steps_active > 0 else 0.0
     mean_eff_base = sum_eff_base_bp / steps_active if steps_active > 0 else base_bp
     mean_sig_1m = sum_sigma_1m / steps_active if steps_active > 0 else 0.0
+    radar_final_mo = np.zeros(K_RADAR, dtype=np.float64)
+    for k in range(K_RADAR):
+        n_k = mo_cnt[k] if mo_cnt[k] < r_win else r_win
+        if n_k > 0:
+            s_mo = 0.0
+            for j in range(n_k):
+                s_mo += mo_buf[k, j]
+            radar_final_mo[k] = s_mo / n_k
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
         max_abs_pos, n_submits, n_cancels, cap_long_pct, cap_short_pct,
         mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
         mean_eff_base, mean_sig_1m, rank_hist,
+        probe_grid, radar_dist_steps, mo_cnt, radar_final_mo, eff_1m_buf[:eff_1m_n],
     )
 
 
@@ -381,6 +533,7 @@ def run_one(
     min_profit_bp=-1.0,
     vol_k=0.0, min_bp=10.0, max_bp=20.0, floor_ratio=0.0,
     lock_decay_start_s=0.0, lock_max_hold_s=0.0, lock_mae_bp=0.0,
+    radar_on=False, radar_horizon_s=60.0, radar_win=20, radar_min_n=5, radar_thresh_bp=2.0,
     custom_label="",
 ):
     t0 = time.time()
@@ -390,6 +543,7 @@ def run_one(
         .risk_adverse_queue_model().no_partial_fill_exchange()
         .trading_value_fee_model(0.0, 0.0005)
         .tick_size(tick_size).lot_size(lot_size)
+        .last_trades_capacity(10_000)
     )
     assets = [a0]
     use_ref = bool(f1)
@@ -409,6 +563,7 @@ def run_one(
         submits, cancels, cap_long_pct, cap_short_pct,
         mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
         mean_eff_base, mean_sig_1m, rank_hist,
+        probe_grid, radar_dist_steps, mo_cnt, radar_final_mo, eff_1m_arr,
     ) = run_wide_quote_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty,
         base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
@@ -419,6 +574,8 @@ def run_one(
         vol_k=vol_k, min_bp=min_bp, max_bp=max_bp, floor_ratio=floor_ratio,
         lock_decay_start_s=lock_decay_start_s, lock_max_hold_s=lock_max_hold_s,
         lock_mae_bp=lock_mae_bp,
+        radar_on=radar_on, radar_horizon_s=radar_horizon_s, radar_win=radar_win,
+        radar_min_n=radar_min_n, radar_thresh_bp=radar_thresh_bp,
     )
     hbt.close()
     rec = recorder.get(0)
@@ -453,6 +610,17 @@ def run_one(
         "valve_unlock_pct": round(float(valve_unlock_pct), 2),
         "mean_eff_base_bp": round(float(mean_eff_base), 2),
         "mean_sigma_1m_bp": round(float(mean_sig_1m), 2),
+        "radar_on": bool(radar_on),
+        "radar_thresh_bp": radar_thresh_bp,
+        "radar_dist_pct": {
+            f"{int(probe_grid[k])}bp": round(100.0 * float(radar_dist_steps[k]) / max(1.0, float(np.sum(radar_dist_steps))), 2)
+            for k in range(len(probe_grid))
+        } if radar_on else {},
+        "radar_level_stats": {
+            f"{int(probe_grid[k])}bp": {"settled_n": int(mo_cnt[k]), "final_mo_bp": round(float(radar_final_mo[k]), 2)}
+            for k in range(len(probe_grid))
+        } if radar_on else {},
+        "eff_d_1m": [round(float(x), 1) for x in eff_1m_arr.tolist()] if radar_on else [],
         "elapsed_s": elapsed,
         "equity": round(float(equity), 4),
         "position": round(float(pos), 4),
@@ -502,6 +670,7 @@ def main():
     ap.add_argument("--sweep-ab", action="store_true", help="Run 6 A (one-sided skew) vs B (cost-basis floor) scenarios")
     ap.add_argument("--sweep-oos", action="store_true", help="Run 4 OOS scenarios: 16bp zero-skew, A2, A3, B3")
     ap.add_argument("--sweep-v2", action="store_true", help="Run 6 Upgrade-2 scenarios: adaptive vol + cost-lock safety valve")
+    ap.add_argument("--sweep-radar", action="store_true", help="Run 6 causal Online Virtual-Table-2 dynamic toxic-zone radar scenarios")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
@@ -518,7 +687,31 @@ def main():
     if not f0:
         raise FileNotFoundError(f"No .npz for {args.symbol} under {args.npz_dir}")
 
-    if args.sweep_v2:
+    if args.sweep_radar:
+        # 6 strictly causal Online Virtual-Table-2 dynamic toxic-zone radar scenarios (zero peeking!)
+        radar_specs = [
+            # (label, base_bp, skew_bp, floor_bp, mp_bp, fl_ratio, dec_s, mh_s, mae, r_on, r_thr)
+            ("R1_radar_zerosk_t2",  16.0, 0.0,  0.0, -1.0, 0.00,    0.0,     0.0,   0.0, True,  2.0),
+            ("R2_radar_zerosk_t4",  16.0, 0.0,  0.0, -1.0, 0.00,    0.0,     0.0,   0.0, True,  4.0),
+            ("R3_radar_A2g_sk05",   16.0, 0.5, 10.0, -1.0, 1.00,    0.0,     0.0,   0.0, True,  2.0),
+            ("R4_radar_B3_valve",   16.0, 1.5, 10.0,  2.0, 0.75, 1800.0, 14400.0, 150.0, True,  2.0),
+            ("R5_radar_B2g_valve",  16.0, 0.5, 10.0,  2.0, 1.00, 1800.0, 14400.0, 200.0, True,  4.0),
+            ("R6_fix16_B2g_valve",  16.0, 0.5, 16.0,  2.0, 1.00, 1800.0, 14400.0, 200.0, False, 0.0),
+        ]
+        runs = []
+        for lbl, b_bp, sk_bp, fl_bp, mp_bp, flr, dec_s, mh_s, mae, r_on, r_thr in radar_specs:
+            runs.append(run_one(
+                f0, f1, args.tick_size, args.lot_size, args.order_qty,
+                base_bp=b_bp, skew_bp=sk_bp, floor_bp=fl_bp,
+                max_units=args.max_units, reprice_ticks=args.reprice_ticks,
+                basis_tau_s=args.basis_tau, min_profit_bp=mp_bp,
+                floor_ratio=flr,
+                lock_decay_start_s=dec_s, lock_max_hold_s=mh_s, lock_mae_bp=mae,
+                radar_on=r_on, radar_horizon_s=60.0, radar_win=20, radar_min_n=5, radar_thresh_bp=r_thr,
+                custom_label=lbl,
+            ))
+        scenarios = None
+    elif args.sweep_v2:
         # 6 controlled Upgrade-2 scenarios on 133.2h pure depth@0ms dataset
         v2_specs = [
             # (label, base_bp, skew_bp, floor_bp, mp_bp, vol_k, min_bp, max_bp, floor_ratio, decay_s, max_hold_s, mae_bp)
