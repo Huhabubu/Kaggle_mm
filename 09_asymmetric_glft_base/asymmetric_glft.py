@@ -81,12 +81,13 @@ def compute_sigma(filled, s1, s2, step_s):
 
 
 @njit(cache=False)
-def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bins=3):
-    """Fit one side's lambda(d) = A * exp(-k * d) via Poisson hazard inversion + WLS (w_j = c_j)."""
+def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bins=3, equal_weight=False):
+    """Fit one side's lambda(d) = A * exp(-k * d) via Poisson hazard inversion (WLS w=c_j or equal-weight OLS)."""
     if n_steps <= 0 or step_s <= 0.0 or grid_ticks <= 0.0:
-        return 0.0, 0.0, False
+        return 0.0, 0.0, 0.0, False
     sw = sx = sy = sxx = sxy = 0.0
     m = 0
+    max_x = 0.0
     for j in range(1, counts.shape[0]):
         c = counts[j]
         if c < min_count:
@@ -94,18 +95,19 @@ def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bi
         p = min(float(c) / float(n_steps), 0.9999)
         x = float(j) * grid_ticks
         y = math.log(-math.log(1.0 - p) / step_s)
-        w = float(c)
+        w = 1.0 if equal_weight else float(c)
         sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y
         m += 1
+        max_x = x
     den = sw * sxx - sx * sx
     if m < min_bins or den <= 0.0:
-        return 0.0, 0.0, False
+        return 0.0, 0.0, max_x, False
     slope = (sw * sxy - sx * sy) / den
     k = -slope
     if not (k > 0.0 and math.isfinite(k)):
-        return 0.0, 0.0, False
+        return 0.0, 0.0, max_x, False
     a = math.exp((sy - slope * sx) / sw)
-    return (a, k, True) if (a > 0.0 and math.isfinite(a)) else (0.0, 0.0, False)
+    return (a, k, max_x, True) if (a > 0.0 and math.isfinite(a)) else (0.0, 0.0, max_x, False)
 
 
 @njit(cache=False)
@@ -184,7 +186,7 @@ def run_asymmetric_glft_hbt(
     max_units=8.0,
     step_ns=100_000_000,       # quote/cancel wakeup step (e.g. 100ms or 10ms)
     fit_step_ns=100_000_000,   # fixed 100ms bucket for rolling intensity/sigma fitting
-    window_steps=6000,         # 600s = 10 min rolling fit window (in fit_step_ns units)
+    window_steps=6000,         # rolling fit window (in fit_step_ns units; 6000=10m, 72000=2h)
     refit_every=50,            # refit every 5s (50 * 100ms)
     grid_ticks=2.0,            # depth bin width in ticks
     max_bins=500,
@@ -199,11 +201,14 @@ def run_asymmetric_glft_hbt(
     basis_tau_s=120.0,         # EMA time constant (seconds) for basis = mid_usdc - mid_ref
     quote_from_touch=False,    # True => anchor outside touch: fair - half_spr - db (<= bb) / fair + half_spr + da (>= ba)
     reprice_ticks=0,           # keep resting order if |order_tick - want_tick| <= reprice_ticks (> reprice_ticks triggers cancel)
+    equal_weight=False,        # False = original WLS (w=c_j); True = equal-weight OLS (w=1)
+    warmup_steps=6000,         # start fitting once >= warmup_steps (growing window up to window_steps)
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single/dual-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
     fit_step_s = fit_step_ns * 1e-9
     sub_per_fit = max(1, int(round(fit_step_ns / step_ns)))
+    eff_warmup = warmup_steps if warmup_steps < window_steps else window_steps
     dx_ring = np.zeros(window_steps, np.float64)
     bid_ring = np.zeros(window_steps, np.int32)
     ask_ring = np.zeros(window_steps, np.int32)
@@ -240,13 +245,26 @@ def run_asymmetric_glft_hbt(
     sum_abs_disloc_t = 0.0
     n_basis = 0
 
-    # Fit & quote telemetry
+    # Fit & health telemetry
+    n_fit_attempts = 0
+    n_fit_both_ok = 0
     n_refits = 0
     n_fallback = 0
     sum_ab = sum_kb = sum_aa = sum_ka = sum_sig = 0.0
     sum_hb0 = sum_ha0 = sum_skew = 0.0
+    sum_maxd_b = sum_maxd_a = 0.0
+    sum_exit_q1 = sum_q_zero = 0.0
+    n_q_zero = 0
     sum_bid_dist_t = sum_ask_dist_t = 0.0
     n_bid_dist = n_ask_dist = 0
+    steps_active = 0
+    steps_cap_long = 0
+    steps_cap_short = 0
+    in_pos = False
+    pos_start_step = 0
+    sum_hold_steps = 0
+    n_hold_episodes = 0
+    max_hold_steps = 0
 
     while hbt.elapse(step_ns) == 0:
         hbt.clear_inactive_orders(0)
@@ -311,13 +329,18 @@ def run_asymmetric_glft_hbt(
             if recorder is not None and record_every > 0 and step % record_every == 0:
                 recorder.record(hbt)
 
-            if step >= window_steps and (step - window_steps) % refit_every == 0:
+            if step >= eff_warmup and (step - eff_warmup) % refit_every == 0:
+                n_fit_attempts += 1
                 sig = compute_sigma(dx_n, dx_s1, dx_s2, fit_step_s)
-                ab, kb, okb = fit_side_intensity(bid_cnt, b_n, fit_step_s, grid_ticks, min_count, 3)
-                aa, ka, oka = fit_side_intensity(ask_cnt, a_n, fit_step_s, grid_ticks, min_count, 3)
+                ab, kb, mdb, okb = fit_side_intensity(bid_cnt, b_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
+                aa, ka, mda, oka = fit_side_intensity(ask_cnt, a_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
+                sum_maxd_b += mdb
+                sum_maxd_a += mda
                 used_fb = False
-                if not (okb and oka):
-                    ap, kp, okp = fit_side_intensity(pool_cnt, p_n, fit_step_s, grid_ticks, min_count, 3)
+                if okb and oka:
+                    n_fit_both_ok += 1
+                else:
+                    ap, kp, _, okp = fit_side_intensity(pool_cnt, p_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
                     if okp:
                         used_fb = True
                         if not okb:
@@ -332,6 +355,11 @@ def run_asymmetric_glft_hbt(
                         n_fallback += 1
                     sum_ab += ab; sum_kb += kb; sum_aa += aa; sum_ka += ka; sum_sig += sig
                     sum_hb0 += half_b0; sum_ha0 += half_a0; sum_skew += skew_q
+                    ex1 = 0.5 * ((half_a0 - skew_q) + (half_b0 - skew_q))
+                    sum_exit_q1 += ex1
+                    if skew_q > 1e-12:
+                        sum_q_zero += (0.5 * (half_b0 + half_a0)) / skew_q
+                        n_q_zero += 1
         if not fitted:
             continue
 
@@ -339,6 +367,24 @@ def run_asymmetric_glft_hbt(
         if abs(pos) > max_abs_pos:
             max_abs_pos = abs(pos)
         q = pos / order_qty
+
+        if is_fit_tick:
+            steps_active += 1
+            if q >= max_units - 0.5:
+                steps_cap_long += 1
+            elif q <= -max_units + 0.5:
+                steps_cap_short += 1
+            has_pos = abs(q) >= 0.5
+            if has_pos and not in_pos:
+                in_pos = True
+                pos_start_step = step
+            elif not has_pos and in_pos:
+                dur = step - pos_start_step
+                sum_hold_steps += dur
+                n_hold_episodes += 1
+                if dur > max_hold_steps:
+                    max_hold_steps = dur
+                in_pos = False
 
         allow_b = q < max_units - 1e-6
         allow_a = q > -max_units + 1e-6
@@ -428,12 +474,24 @@ def run_asymmetric_glft_hbt(
             oid += 1
             n_submits += 1
 
+    if in_pos:
+        dur = step - pos_start_step
+        sum_hold_steps += dur
+        n_hold_episodes += 1
+        if dur > max_hold_steps:
+            max_hold_steps = dur
+
     if recorder is not None:
         recorder.record(hbt)
     st = hbt.state_values(0)
     end_d = hbt.depth(0)
     end_mid = 0.5 * (end_d.best_bid_tick + end_d.best_ask_tick) * tick_size
     equity = st.balance + st.position * end_mid - st.fee
+    cap_l_pct = 100.0 * steps_cap_long / steps_active if steps_active > 0 else 0.0
+    cap_s_pct = 100.0 * steps_cap_short / steps_active if steps_active > 0 else 0.0
+    mean_hold_s = (sum_hold_steps / n_hold_episodes) * fit_step_s if n_hold_episodes > 0 else 0.0
+    max_hold_s = max_hold_steps * fit_step_s
+    fit_ok_pct = 100.0 * n_fit_both_ok / n_fit_attempts if n_fit_attempts > 0 else 0.0
     fit_means = np.array([
         float(n_refits),
         float(n_fallback),
@@ -449,6 +507,15 @@ def run_asymmetric_glft_hbt(
         sum_ask_dist_t / n_ask_dist if n_ask_dist > 0 else 0.0,
         sum_basis_px / n_basis if n_basis > 0 else 0.0,
         sum_abs_disloc_t / n_basis if n_basis > 0 else 0.0,
+        fit_ok_pct,
+        sum_maxd_b / n_fit_attempts if n_fit_attempts > 0 else 0.0,
+        sum_maxd_a / n_fit_attempts if n_fit_attempts > 0 else 0.0,
+        sum_exit_q1 / n_refits if n_refits > 0 else 0.0,
+        sum_q_zero / n_q_zero if n_q_zero > 0 else 0.0,
+        cap_l_pct,
+        cap_s_pct,
+        mean_hold_s,
+        max_hold_s,
     ], dtype=np.float64)
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
@@ -500,6 +567,23 @@ def summarize_diff_hist(diff_1d: np.ndarray) -> dict:
     }
 
 
+def infer_tick_size(npz_path: str, fallback: float) -> float:
+    arr = np.load(npz_path)["data"]
+    px = arr["px"]
+    px = px[(px > 0.0) & np.isfinite(px)]
+    if len(px) < 10:
+        return fallback
+    uniq = np.unique(px)
+    if len(uniq) < 2:
+        return fallback
+    for exp in range(2, -10, -1):
+        cand = 10.0 ** exp
+        scaled = uniq / cand
+        if np.all(np.abs(scaled - np.round(scaled)) < 1e-4):
+            return cand
+    return fallback
+
+
 def run_backtest_from_npz(
     npz_paths,
     tick_size,
@@ -524,6 +608,10 @@ def run_backtest_from_npz(
     step_ms=100.0,
     quote_from_touch=False,
     reprice_ticks=0,
+    window_steps=6000,
+    warmup_steps=6000,
+    max_bins=500,
+    equal_weight=False,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -573,6 +661,10 @@ def run_backtest_from_npz(
         basis_tau_s=basis_tau_s,
         quote_from_touch=quote_from_touch,
         reprice_ticks=int(reprice_ticks),
+        window_steps=int(window_steps),
+        warmup_steps=int(warmup_steps),
+        max_bins=int(max_bins),
+        equal_weight=bool(equal_weight),
     )
     hbt.close()
 
@@ -601,6 +693,15 @@ def run_backtest_from_npz(
             "live_ask_dist_from_ba_ticks": round(float(fm[11]), 2),
             "mean_ema_basis_px": round(float(fm[12]), 6),
             "mean_abs_anchor_disloc_ticks": round(float(fm[13]), 3),
+            "fit_ok_pct": round(float(fm[14]), 2),
+            "max_d_b_ticks": round(float(fm[15]), 3),
+            "max_d_a_ticks": round(float(fm[16]), 3),
+            "exit_q1_ticks": round(float(fm[17]), 3),
+            "q_zero": round(float(fm[18]), 2),
+            "cap_long_pct": round(float(fm[19]), 2),
+            "cap_short_pct": round(float(fm[20]), 2),
+            "mean_hold_min": round(float(fm[21]) / 60.0, 2),
+            "max_hold_min": round(float(fm[22]) / 60.0, 2),
         },
         "level_ranks": {
             "live_bid": summarize_rank_hist(rank_hist[0]),
@@ -686,6 +787,10 @@ def _cli():
     ap.add_argument("--gamma", type=float, default=0.0015)
     ap.add_argument("--max-units", type=float, default=8.0)
     ap.add_argument("--grid-ticks", type=float, default=2.0)
+    ap.add_argument("--window-steps", type=int, default=6000, help="Rolling fit window in 100ms steps (6000=10m, 72000=2h)")
+    ap.add_argument("--warmup-steps", type=int, default=6000, help="Warmup before starting refits (100ms steps)")
+    ap.add_argument("--equal-weight", action="store_true", help="Use equal-weight OLS (w=1) instead of WLS (w=c_j)")
+    ap.add_argument("--sweep-fit-ab", action="store_true", help="Run pure-GLFT A/B (10m WLS vs 2h OLS across gamma_usdc) on comma-separated symbols")
     ap.add_argument("--maker-fee", type=float, default=0.0)
     ap.add_argument("--taker-fee", type=float, default=0.0005)
     ap.add_argument("--latency-ms", type=float, default=1.0)
@@ -710,6 +815,132 @@ def _cli():
         hb2, ha2, _ = asymmetric_glft_coefficients(0.55, 0.0969, 0.3134, 0.0928, 27.1, 0.01, 1.0)
         assert hb2 > ha2, (hb2, ha2)
         print(f"SLIM ASYMMETRIC GLFT OK | HAS_HBT={HAS_HBT} | HYPE q=0: db={hb2:.2f}t, da={ha2:.2f}t")
+        return
+
+    if args.sweep_fit_ab:
+        import time
+        LOT_SPECS = {
+            "1000PEPEUSDC": 1.0, "ETHFIUSDC": 0.1, "CRVUSDC": 0.1,
+            "TRXUSDC": 1.0, "WLFIUSDC": 1.0, "BIOUSDC": 1.0,
+            "HYPEUSDC": 0.01, "TIAUSDC": 1.0, "PENGUUSDC": 1.0,
+            "AAVEUSDC": 0.1, "ENAUSDC": 1.0, "BCHUSDC": 0.001,
+            "HBARUSDC": 1.0, "ORDIUSDC": 0.1,
+        }
+        sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
+        ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
+        # 4 strictly controlled pure-GLFT arms (NO quote-from-touch, NO deadband, NO outer floor):
+        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc)
+        arms = [
+            ("A_10m_WLS_g10",  6000,  6000, False, 10.0),
+            ("B1_2h_OLS_g1",  72000,  6000, True,   1.0),
+            ("B2_2h_OLS_g5",  72000,  6000, True,   5.0),
+            ("B3_2h_OLS_g10", 72000,  6000, True,  10.0),
+        ]
+        all_runs = []
+        for idx, sym_u in enumerate(sym_list):
+            ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
+            f0 = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_u.lower() in p.name.lower())
+            f1 = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_u.lower() in p.name.lower()) if ref_u else None
+            if not f0:
+                print(f"[SKIP] No .npz for {sym_u}", flush=True)
+                continue
+            t_sz = infer_tick_size(f0[0], args.tick_size)
+            r_t_sz = infer_tick_size(f1[0], t_sz) if f1 else t_sz
+            l_sz = LOT_SPECS.get(sym_u, args.lot_size)
+            arr0 = np.load(f0[0])["data"]
+            valid_px = arr0["px"][arr0["px"] > 0.0]
+            first_px = float(valid_px[0]) if len(valid_px) > 0 else 1.0
+            tick_bp = 1e4 * t_sz / first_px
+            raw_qty = 10.0 / first_px
+            o_qty = max(l_sz, round(round(raw_qty / l_sz) * l_sz, 8))
+            notional = o_qty * first_px
+            grid_t = 0.5 / tick_bp  # uniform 0.5bp bin width across all symbols
+            print(
+                f"=== GLFT FIT A/B [{sym_u}/{ref_u}] px0={first_px:.6g} tick={t_sz:g} ({tick_bp:.2f}bp) "
+                f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t (0.5bp) ===",
+                flush=True,
+            )
+            for arm_name, w_steps, wu_steps, eq_w, g_usdc in arms:
+                t0 = time.time()
+                g_tick = float(gamma_from_usdc(g_usdc, notional, t_sz, first_px))
+                res = run_backtest_from_npz(
+                    npz_paths=f0, tick_size=t_sz, lot_size=l_sz, order_qty=o_qty,
+                    gamma=g_tick, max_units=args.max_units,
+                    grid_ticks=grid_t, max_bins=100,
+                    maker_fee=args.maker_fee, taker_fee=args.taker_fee,
+                    latency_ns=int(args.latency_ms * 1_000_000),
+                    allow_inside=not args.no_inside,
+                    resample=args.resample,
+                    ref_npz_paths=f1, ref_tick_size=r_t_sz, ref_lot_size=l_sz,
+                    basis_tau_s=args.basis_tau, step_ms=args.step_ms,
+                    quote_from_touch=args.quote_from_touch, reprice_ticks=args.reprice_ticks,
+                    window_steps=w_steps, warmup_steps=wu_steps, equal_weight=eq_w,
+                )
+                stats_obj = res.pop("stats", None)
+                rec = res.pop("record", None)
+                elapsed = round(time.time() - t0, 1)
+                fm = res["fit_means"]
+                row = {
+                    "symbol": sym_u,
+                    "ref_symbol": ref_u,
+                    "arm": arm_name,
+                    "window_min": round(w_steps * 0.1 / 60.0, 1),
+                    "equal_weight": eq_w,
+                    "gamma_usdc": g_usdc,
+                    "gamma_tick": round(g_tick, 8),
+                    "tick_size": t_sz,
+                    "tick_bp": round(tick_bp, 3),
+                    "first_px": round(first_px, 7),
+                    "order_qty": o_qty,
+                    "elapsed_s": elapsed,
+                    "summary": res,
+                    "health_bp": {
+                        "fit_ok_pct": fm["fit_ok_pct"],
+                        "max_d_b_bp": round(fm["max_d_b_ticks"] * tick_bp, 2),
+                        "max_d_a_bp": round(fm["max_d_a_ticks"] * tick_bp, 2),
+                        "inv_kb_bp": round(tick_bp / fm["k_b"], 2) if fm["k_b"] > 0 else None,
+                        "inv_ka_bp": round(tick_bp / fm["k_a"], 2) if fm["k_a"] > 0 else None,
+                        "half_b0_bp": round(fm["half_b0_ticks"] * tick_bp, 2),
+                        "half_a0_bp": round(fm["half_a0_ticks"] * tick_bp, 2),
+                        "skew_q_bp": round(fm["skew_q_ticks"] * tick_bp, 2),
+                        "exit_q1_bp": round(fm["exit_q1_ticks"] * tick_bp, 2),
+                        "q_zero": fm["q_zero"],
+                        "cap_long_pct": fm["cap_long_pct"],
+                        "cap_short_pct": fm["cap_short_pct"],
+                        "mean_hold_min": fm["mean_hold_min"],
+                        "max_hold_min": fm["max_hold_min"],
+                        "rank1_bid_pct": res["level_ranks"]["live_bid"].get("rank1_pct"),
+                        "rank_bid_mean": res["level_ranks"]["live_bid"].get("mean"),
+                    },
+                    "hftbacktest_stats": _stats_to_dicts(stats_obj) if stats_obj is not None else [],
+                    "series_1m": _downsample_1m(rec) if rec is not None else {},
+                }
+                all_runs.append(row)
+                hb = row["health_bp"]
+                print(
+                    f"  [{sym_u} | {arm_name:14s}] eq={res['equity']:+7.2f} ({res['bps_per_turnover']:+6.2f}bp) "
+                    f"trd={res['num_trades']:5d} | fitOK={hb['fit_ok_pct']:5.1f}% maxD={hb['max_d_b_bp']:4.1f}bp "
+                    f"1/k={hb['inv_kb_bp']}bp hb0={hb['half_b0_bp']:4.1f}bp ex1={hb['exit_q1_bp']:+5.2f}bp "
+                    f"qz={hb['q_zero']:4.1f} cap=({hb['cap_long_pct']:.1f}/{hb['cap_short_pct']:.1f}%) "
+                    f"r1={hb['rank1_bid_pct']}% hold={hb['mean_hold_min']:.1f}m | {elapsed}s",
+                    flush=True,
+                )
+        report = {
+            "status": "complete",
+            "mode": "sweep_fit_ab",
+            "config": {
+                "symbols": sym_list,
+                "allow_inside": not args.no_inside,
+                "quote_from_touch": args.quote_from_touch,
+                "reprice_ticks": args.reprice_ticks,
+                "basis_tau_s": args.basis_tau,
+                "max_units": args.max_units,
+            },
+            "runs": all_runs,
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"WROTE REPORT: {args.out_json} ({os.path.getsize(args.out_json)} bytes)", flush=True)
         return
 
     sym_lo = args.symbol.lower()
@@ -747,6 +978,9 @@ def _cli():
         step_ms=args.step_ms,
         quote_from_touch=args.quote_from_touch,
         reprice_ticks=args.reprice_ticks,
+        window_steps=args.window_steps,
+        warmup_steps=args.warmup_steps,
+        equal_weight=args.equal_weight,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
