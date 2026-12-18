@@ -526,6 +526,24 @@ def _downsample_1m(rec) -> dict:
     }
 
 
+def infer_tick_size(npz_path: str, fallback: float) -> float:
+    """Verify/infer historical power-of-10 tick_size directly from NPZ order-book prices."""
+    arr = np.load(npz_path)["data"]
+    px = arr["px"]
+    px = px[(px > 0.0) & np.isfinite(px)]
+    if len(px) < 10:
+        return fallback
+    uniq = np.unique(px)
+    if len(uniq) < 2:
+        return fallback
+    for exp in range(2, -10, -1):
+        cand = 10.0 ** exp
+        scaled = uniq / cand
+        if np.all(np.abs(scaled - np.round(scaled)) < 1e-4):
+            return cand
+    return fallback
+
+
 def run_one(
     f0, f1, tick_size, lot_size, order_qty,
     base_bp, skew_bp, floor_bp, max_units,
@@ -535,8 +553,10 @@ def run_one(
     lock_decay_start_s=0.0, lock_max_hold_s=0.0, lock_mae_bp=0.0,
     radar_on=False, radar_horizon_s=60.0, radar_win=20, radar_min_n=5, radar_thresh_bp=2.0,
     custom_label="",
+    ref_tick_size=None,
 ):
     t0 = time.time()
+    r_tick = float(ref_tick_size) if ref_tick_size is not None else float(tick_size)
     a0 = (
         BacktestAsset().data(f0).linear_asset(1.0)
         .constant_order_latency(latency_ns, latency_ns)
@@ -553,7 +573,7 @@ def run_one(
             .constant_order_latency(latency_ns, latency_ns)
             .risk_adverse_queue_model().no_partial_fill_exchange()
             .trading_value_fee_model(0.0, 0.0005)
-            .tick_size(tick_size).lot_size(lot_size)
+            .tick_size(r_tick).lot_size(lot_size)
         )
         assets.append(a1)
     hbt = HashMapMarketDepthBacktest(assets)
@@ -569,7 +589,7 @@ def run_one(
         base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
         max_units=max_units, reprice_ticks=reprice_ticks,
         recorder=recorder.recorder, record_every=100, rank_sample_every=10,
-        use_ref=use_ref, ref_tick_size=tick_size, basis_tau_s=basis_tau_s,
+        use_ref=use_ref, ref_tick_size=r_tick, basis_tau_s=basis_tau_s,
         min_profit_bp=min_profit_bp,
         vol_k=vol_k, min_bp=min_bp, max_bp=max_bp, floor_ratio=floor_ratio,
         lock_decay_start_s=lock_decay_start_s, lock_max_hold_s=lock_max_hold_s,
@@ -692,7 +712,7 @@ def main():
         "CRVUSDC":      (1e-4, 0.1),
         "ETHFIUSDC":    (1e-4, 0.1),
         "TRXUSDC":      (1e-5, 1.0),
-        "WLFIUSDC":     (1e-6, 1.0),
+        "WLFIUSDC":     (1e-5, 1.0),   # 1e-5 during 2026-12-06..12-12 (changed to 1e-6 on 2026-12-16)
         "BIOUSDC":      (1e-5, 1.0),
     }
 
@@ -706,7 +726,13 @@ def main():
             f1_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_u.lower() in p.name.lower()) if ref_u else None
             if not f0_s:
                 raise FileNotFoundError(f"No .npz for {sym_u} under {args.npz_dir}")
-            t_sz, l_sz = PAIR_SPECS.get(sym_u, (args.tick_size, args.lot_size))
+            spec_t_sz, l_sz = PAIR_SPECS.get(sym_u, (args.tick_size, args.lot_size))
+            t_sz = infer_tick_size(f0_s[0], spec_t_sz)
+            if abs(t_sz - spec_t_sz) > 1e-12:
+                print(f"[TICK_AUTOFIX] {sym_u}: spec={spec_t_sz:g} -> npz={t_sz:g}", flush=True)
+            ref_t_sz = infer_tick_size(f1_s[0], t_sz) if f1_s else t_sz
+            if f1_s and abs(ref_t_sz - t_sz) > 1e-12:
+                print(f"[REF_TICK_DIFF] {ref_u}: target={t_sz:g} ref={ref_t_sz:g}", flush=True)
             arr0 = np.load(f0_s[0])["data"]
             valid_px = arr0["px"][arr0["px"] > 0.0]
             first_px = float(valid_px[0]) if len(valid_px) > 0 else 1.0
@@ -715,7 +741,7 @@ def main():
             rp_t = max(1, int(round(0.5e-4 * first_px / t_sz)))
             print(
                 f"=== R6 MULTI [{sym_u} / {ref_u}] files={len(f0_s)}/{len(f1_s) if f1_s else 0} "
-                f"px0={first_px:.6g} tick={t_sz:g} lot={l_sz:g} qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t ===",
+                f"px0={first_px:.6g} tick={t_sz:g} (ref={ref_t_sz:g}) lot={l_sz:g} qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t ===",
                 flush=True,
             )
             r_one = run_one(
@@ -727,10 +753,12 @@ def main():
                 lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
                 radar_on=False,
                 custom_label=f"R6_{sym_u}",
+                ref_tick_size=ref_t_sz,
             )
             r_one["symbol"] = sym_u
             r_one["ref_symbol"] = ref_u
             r_one["tick_size"] = t_sz
+            r_one["ref_tick_size"] = ref_t_sz
             r_one["lot_size"] = l_sz
             r_one["order_qty"] = o_qty
             r_one["first_px"] = round(first_px, 6)
