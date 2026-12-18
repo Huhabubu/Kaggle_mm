@@ -104,7 +104,7 @@ def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bi
         return 0.0, 0.0, max_x, False
     slope = (sw * sxy - sx * sy) / den
     k = -slope
-    if not (k > 0.0 and math.isfinite(k)):
+    if not (k > 1e-6 and math.isfinite(k)):
         return 0.0, 0.0, max_x, False
     a = math.exp((sy - slope * sx) / sw)
     return (a, k, max_x, True) if (a > 0.0 and math.isfinite(a)) else (0.0, 0.0, max_x, False)
@@ -878,10 +878,10 @@ def _cli():
             raw_qty = 10.0 / first_px
             o_qty = max(l_sz, round(round(raw_qty / l_sz) * l_sz, 8))
             notional = o_qty * first_px
-            grid_t = 0.5 / tick_bp  # uniform 0.5bp bin width across all symbols
+            grid_t = max(1.0, 0.5 / tick_bp)  # at least 1 real tick per bin (min 0.5bp for fine-tick coins)
             print(
-                f"=== GLFT FIT A/B [{sym_u}/{ref_u}] px0={first_px:.6g} tick={t_sz:g} ({tick_bp:.2f}bp) "
-                f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t (0.5bp) ===",
+                f"=== GLFT FIT [{sym_u}/{ref_u}] px0={first_px:.6g} tick={t_sz:g} ({tick_bp:.2f}bp) "
+                f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t ({grid_t*tick_bp:.2f}bp) ===",
                 flush=True,
             )
             for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch, f_touch in arms:
