@@ -121,6 +121,9 @@ def convert_zst_stream(
     symbols: list[str],
     out_root: Path,
     delete_zst_after: bool = False,
+    state: dict | None = None,
+    start_idx: int = 0,
+    write_manifest: bool = True,
 ) -> dict:
     """Stream-convert `.tsv.zst` files into validated per-symbol `hftbacktest` `.npz` chunks."""
     if not HAS_HBT:
@@ -128,28 +131,30 @@ def convert_zst_stream(
 
     syms = [s.upper() for s in symbols]
     sym_lowers = {s: s.lower() for s in syms}
-    state = {}
-    for s in syms:
-        d = out_root / s
-        d.mkdir(parents=True, exist_ok=True)
-        for old in d.glob("*.npz"):
-            old.unlink()
-        state[s] = {
-            "dir": d,
-            "snap_anchored": False,
-            "last_u": 0,
-            "prev_max_ex": -1,
-            "files": [],
-            "events": 0,
-            "trades": 0,
-            "depth_updates": 0,
-            "first_ts_ns": None,
-            "last_ts_ns": None,
-            "boundary_fixes": 0,
-        }
+    if state is None:
+        state = {}
+        for s in syms:
+            d = out_root / s
+            d.mkdir(parents=True, exist_ok=True)
+            for old in d.glob("*.npz"):
+                old.unlink()
+            state[s] = {
+                "dir": d,
+                "snap_anchored": False,
+                "last_u": 0,
+                "prev_max_ex": -1,
+                "files": [],
+                "events": 0,
+                "trades": 0,
+                "depth_updates": 0,
+                "first_ts_ns": None,
+                "last_ts_ns": None,
+                "boundary_fixes": 0,
+            }
 
     t0 = time.time()
-    for f_idx, zst in enumerate(zst_files):
+    for local_i, zst in enumerate(zst_files):
+        f_idx = start_idx + local_i
         per_sym = {s: ([], [], [], [], []) for s in syms}
         proc = subprocess.Popen(
             ["zstdcat", str(zst)],
@@ -296,7 +301,8 @@ def convert_zst_stream(
         }
         (st["dir"] / "manifest.json").write_text(json.dumps(sym_meta, indent=2), encoding="utf-8")
         manifest["symbols"][s] = sym_meta
-    (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if write_manifest:
+        (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
 
@@ -323,29 +329,68 @@ def download_and_convert(
         raw_dir = out_dir / "_raw_zst" if keep_raw else tmp / "raw_zst"
         raw_dir.mkdir(parents=True, exist_ok=True)
 
-        # Parallel download with rclone --transfers 8 --files-from (preserving exact hour order)
-        flist = tmp / "files_from.txt"
-        flist.write_text("\n".join(rels) + "\n", encoding="utf-8")
-        subprocess.run(
-            [
-                "rclone", "--config", cfg, "copy", remote, str(raw_dir),
-                "--files-from", str(flist),
-                "--transfers", "8",
-                "--checkers", "8",
-            ],
-            check=True,
-        )
-        local_zsts = [raw_dir / rel for rel in rels]
-        missing = [p for p in local_zsts if not p.is_file()]
-        if missing:
-            raise FileNotFoundError(f"Missing {len(missing)} downloaded files, e.g. {missing[0]}")
+        # Batched parallel download (16h per batch, ~2.5 GB peak raw disk) + streaming .npz conversion
+        syms_up = [s.upper() for s in symbols]
+        shared_state = {}
+        for s in syms_up:
+            d = out_dir / s
+            d.mkdir(parents=True, exist_ok=True)
+            for old in d.glob("*.npz"):
+                old.unlink()
+            shared_state[s] = {
+                "dir": d,
+                "snap_anchored": False,
+                "last_u": 0,
+                "prev_max_ex": -1,
+                "files": [],
+                "events": 0,
+                "trades": 0,
+                "depth_updates": 0,
+                "first_ts_ns": None,
+                "last_ts_ns": None,
+                "boundary_fixes": 0,
+            }
 
-        manifest = convert_zst_stream(
-            local_zsts,
-            symbols=symbols,
-            out_root=out_dir,
-            delete_zst_after=not keep_raw,
-        )
+        batch_size = 16
+        t_all = time.time()
+        manifest = {}
+        for b_start in range(0, len(rels), batch_size):
+            batch_rels = rels[b_start : b_start + batch_size]
+            flist = tmp / f"files_from_{b_start}.txt"
+            flist.write_text("\n".join(batch_rels) + "\n", encoding="utf-8")
+            subprocess.run(
+                [
+                    "rclone", "--config", cfg, "copy", remote, str(raw_dir),
+                    "--files-from", str(flist),
+                    "--transfers", "8",
+                    "--checkers", "8",
+                ],
+                check=True,
+            )
+            local_zsts = [raw_dir / rel for rel in batch_rels]
+            missing = [p for p in local_zsts if not p.is_file()]
+            if missing:
+                raise FileNotFoundError(f"Missing {len(missing)} downloaded files, e.g. {missing[0]}")
+
+            is_last = (b_start + batch_size) >= len(rels)
+            manifest = convert_zst_stream(
+                local_zsts,
+                symbols=symbols,
+                out_root=out_dir,
+                delete_zst_after=not keep_raw,
+                state=shared_state,
+                start_idx=b_start,
+                write_manifest=is_last,
+            )
+            print(
+                f"Batch {b_start // batch_size + 1}/{(len(rels) + batch_size - 1) // batch_size} "
+                f"done ({min(b_start + batch_size, len(rels))}/{len(rels)} hours, {time.time() - t_all:.1f}s)",
+                flush=True,
+            )
+
+        manifest["elapsed_s"] = round(time.time() - t_all, 1)
+        manifest["source_files"] = len(rels)
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         print("CONVERTED MANIFEST:", json.dumps(manifest, indent=2), flush=True)
         return manifest
 
