@@ -83,6 +83,14 @@ def run_wide_quote_hbt(
     ref_tick_size=0.001,
     basis_tau_s=120.0,
     min_profit_bp=-1.0,        # >=0 enables separate long/short avg_cost protection floor
+    vol_k=0.0,                 # >0 enables online EWMA sigma_1m adaptive base_bp = clip(vol_k*sigma_1m, min_bp, max_bp)
+    min_bp=10.0,
+    max_bp=20.0,
+    floor_ratio=0.0,           # >0 sets eff_floor_bp = eff_base_bp * floor_ratio (else fixed floor_bp)
+    vol_tau_s=1800.0,          # 30m EWMA volatility window
+    lock_decay_start_s=0.0,    # >0 starts decaying min_profit_bp toward 0 after this hold duration
+    lock_max_hold_s=0.0,       # >0 releases cost lock after this hold duration (prevents 49h traps)
+    lock_mae_bp=0.0,           # >0 releases cost lock if adverse excursion >= lock_mae_bp
 ):
     step_s = step_ns * 1e-9
     alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
@@ -104,7 +112,17 @@ def run_wide_quote_hbt(
     prev_pos = 0.0
     prev_bal = 0.0
     avg_cost = 0.0
+    pos_open_step = -1
     cost_lock_steps = 0
+    valve_unlock_steps = 0
+    vol_sample_every = 100  # 10s
+    vol_dt_s = vol_sample_every * step_s
+    alpha_vol = 1.0 - math.exp(-vol_dt_s / vol_tau_s) if vol_tau_s > 0.0 else 0.0
+    prev_vol_px = np.nan
+    init_sig = (base_bp / vol_k) if vol_k > 0.0 else 15.0
+    ewma_var_1m = init_sig * init_sig
+    sum_eff_base_bp = 0.0
+    sum_sigma_1m = 0.0
 
     while hbt.elapse(step_ns) == 0:
         hbt.clear_inactive_orders(0)
@@ -132,6 +150,12 @@ def run_wide_quote_hbt(
             fair_px = raw_mid_px
 
         step += 1
+        if step % vol_sample_every == 0:
+            if math.isfinite(prev_vol_px) and prev_vol_px > 0.0 and fair_px > 0.0:
+                r_bp = math.log(fair_px / prev_vol_px) * 1e4
+                var_1m_sample = (60.0 / vol_dt_s) * r_bp * r_bp
+                ewma_var_1m = (1.0 - alpha_vol) * ewma_var_1m + alpha_vol * var_1m_sample
+            prev_vol_px = fair_px
         if recorder is not None and record_every > 0 and step % record_every == 0:
             recorder.record(hbt)
         if step < warmup_steps:
@@ -146,13 +170,16 @@ def run_wide_quote_hbt(
             if fill_px > 0.0 and math.isfinite(fill_px):
                 if abs(prev_pos) <= 1e-12:
                     avg_cost = fill_px
+                    pos_open_step = step
                 elif prev_pos * dq > 0.0:
                     avg_cost = (abs(prev_pos) * avg_cost + abs(dq) * fill_px) / abs(pos)
                 else:
                     if abs(pos) <= 1e-12:
                         avg_cost = 0.0
+                        pos_open_step = -1
                     elif prev_pos * pos < 0.0:
                         avg_cost = fill_px
+                        pos_open_step = step
         prev_pos = pos
         prev_bal = bal
         if abs(pos) > max_abs_pos:
@@ -167,31 +194,60 @@ def run_wide_quote_hbt(
         allow_b = q < max_units - 1e-6
         allow_a = q > -max_units + 1e-6
 
-        if skew_bp > 0.0:
-            db_bp = base_bp + skew_bp * q
-            da_bp = base_bp - skew_bp * q
-            if db_bp < floor_bp:
-                db_bp = floor_bp
-            if da_bp < floor_bp:
-                da_bp = floor_bp
+        sigma_1m = math.sqrt(ewma_var_1m) if ewma_var_1m > 0.0 else 0.0
+        if vol_k > 0.0:
+            eff_base_bp = vol_k * sigma_1m
+            if eff_base_bp < min_bp:
+                eff_base_bp = min_bp
+            elif eff_base_bp > max_bp:
+                eff_base_bp = max_bp
         else:
-            db_bp = base_bp
-            da_bp = base_bp
+            eff_base_bp = base_bp
+        eff_floor_bp = (eff_base_bp * floor_ratio) if floor_ratio > 0.0 else floor_bp
+        sum_eff_base_bp += eff_base_bp
+        sum_sigma_1m += sigma_1m
+
+        if skew_bp > 0.0:
+            db_bp = eff_base_bp + skew_bp * q
+            da_bp = eff_base_bp - skew_bp * q
+            if db_bp < eff_floor_bp:
+                db_bp = eff_floor_bp
+            if da_bp < eff_floor_bp:
+                da_bp = eff_floor_bp
+        else:
+            db_bp = eff_base_bp
+            da_bp = eff_base_bp
 
         want_b = int(math.floor((fair_px * (1.0 - db_bp * 1e-4)) / tick_size))
         want_a = int(math.ceil((fair_px * (1.0 + da_bp * 1e-4)) / tick_size))
-        # Optional separate long/short avg_cost floor (prevents selling long below cost / buying short above cost)
-        if min_profit_bp >= 0.0 and avg_cost > 0.0:
-            if pos > 1e-9:
-                min_a_t = int(math.ceil((avg_cost * (1.0 + min_profit_bp * 1e-4)) / tick_size))
-                if want_a < min_a_t:
-                    want_a = min_a_t
-                    cost_lock_steps += 1
-            elif pos < -1e-9:
-                max_b_t = int(math.floor((avg_cost * (1.0 - min_profit_bp * 1e-4)) / tick_size))
-                if want_b > max_b_t:
-                    want_b = max_b_t
-                    cost_lock_steps += 1
+        # Optional separate long/short avg_cost floor + safety valve (time-decay / MAE unlock)
+        if min_profit_bp >= 0.0 and avg_cost > 0.0 and abs(pos) > 1e-9:
+            hold_s = (step - pos_open_step) * step_s if pos_open_step >= 0 else 0.0
+            adv_bp = ((avg_cost - fair_px) / avg_cost * 1e4) if pos > 0.0 else ((fair_px - avg_cost) / avg_cost * 1e4)
+            valve_release = False
+            if lock_mae_bp > 0.0 and adv_bp >= lock_mae_bp:
+                valve_release = True
+            if lock_max_hold_s > 0.0 and hold_s >= lock_max_hold_s:
+                valve_release = True
+            if valve_release:
+                valve_unlock_steps += 1
+            else:
+                eff_mp_bp = min_profit_bp
+                if lock_decay_start_s > 0.0 and lock_max_hold_s > lock_decay_start_s and hold_s > lock_decay_start_s:
+                    frac = (hold_s - lock_decay_start_s) / (lock_max_hold_s - lock_decay_start_s)
+                    if frac > 1.0:
+                        frac = 1.0
+                    eff_mp_bp = min_profit_bp * (1.0 - frac)
+                if pos > 1e-9:
+                    min_a_t = int(math.ceil((avg_cost * (1.0 + eff_mp_bp * 1e-4)) / tick_size))
+                    if want_a < min_a_t:
+                        want_a = min_a_t
+                        cost_lock_steps += 1
+                elif pos < -1e-9:
+                    max_b_t = int(math.floor((avg_cost * (1.0 - eff_mp_bp * 1e-4)) / tick_size))
+                    if want_b > max_b_t:
+                        want_b = max_b_t
+                        cost_lock_steps += 1
         # Strictly outside best_bid / best_ask (never jump inside spread)
         if want_b > bb:
             want_b = bb
@@ -249,10 +305,14 @@ def run_wide_quote_hbt(
     mean_b_dist = sum_bid_dist_t / n_bid_dist if n_bid_dist > 0 else 0.0
     mean_a_dist = sum_ask_dist_t / n_ask_dist if n_ask_dist > 0 else 0.0
     cost_lock_pct = 100.0 * cost_lock_steps / steps_active if steps_active > 0 else 0.0
+    valve_unlock_pct = 100.0 * valve_unlock_steps / steps_active if steps_active > 0 else 0.0
+    mean_eff_base = sum_eff_base_bp / steps_active if steps_active > 0 else base_bp
+    mean_sig_1m = sum_sigma_1m / steps_active if steps_active > 0 else 0.0
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
         max_abs_pos, n_submits, n_cancels, cap_long_pct, cap_short_pct,
-        mean_b_dist, mean_a_dist, cost_lock_pct, rank_hist,
+        mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
+        mean_eff_base, mean_sig_1m, rank_hist,
     )
 
 
@@ -319,6 +379,9 @@ def run_one(
     base_bp, skew_bp, floor_bp, max_units,
     reprice_ticks=3, basis_tau_s=120.0, latency_ns=1_000_000,
     min_profit_bp=-1.0,
+    vol_k=0.0, min_bp=10.0, max_bp=20.0, floor_ratio=0.0,
+    lock_decay_start_s=0.0, lock_max_hold_s=0.0, lock_mae_bp=0.0,
+    custom_label="",
 ):
     t0 = time.time()
     a0 = (
@@ -344,7 +407,8 @@ def run_one(
     (
         equity, pos, trd_val, fee, num_trades, max_abs_pos,
         submits, cancels, cap_long_pct, cap_short_pct,
-        mean_b_dist, mean_a_dist, cost_lock_pct, rank_hist,
+        mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
+        mean_eff_base, mean_sig_1m, rank_hist,
     ) = run_wide_quote_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty,
         base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
@@ -352,6 +416,9 @@ def run_one(
         recorder=recorder.recorder, record_every=100, rank_sample_every=10,
         use_ref=use_ref, ref_tick_size=tick_size, basis_tau_s=basis_tau_s,
         min_profit_bp=min_profit_bp,
+        vol_k=vol_k, min_bp=min_bp, max_bp=max_bp, floor_ratio=floor_ratio,
+        lock_decay_start_s=lock_decay_start_s, lock_max_hold_s=lock_max_hold_s,
+        lock_mae_bp=lock_mae_bp,
     )
     hbt.close()
     rec = recorder.get(0)
@@ -369,14 +436,23 @@ def run_one(
     stats_obj = LinearAssetRecord(rec).resample("5m").stats(metrics)
     elapsed = round(time.time() - t0, 1)
     cf_tag = f"_cf={min_profit_bp:g}" if min_profit_bp >= 0.0 else ""
-    label = f"d={int(base_bp)}bp_skew={skew_bp:g}_fl={floor_bp:g}{cf_tag}"
+    label = custom_label if custom_label else f"d={int(base_bp)}bp_skew={skew_bp:g}_fl={floor_bp:g}{cf_tag}"
     res = {
         "label": label,
         "base_bp": base_bp,
         "skew_bp": skew_bp,
         "floor_bp": floor_bp,
         "min_profit_bp": min_profit_bp,
+        "vol_k": vol_k,
+        "min_bp": min_bp,
+        "max_bp": max_bp,
+        "floor_ratio": floor_ratio,
+        "lock_max_hold_s": lock_max_hold_s,
+        "lock_mae_bp": lock_mae_bp,
         "cost_lock_pct": round(float(cost_lock_pct), 2),
+        "valve_unlock_pct": round(float(valve_unlock_pct), 2),
+        "mean_eff_base_bp": round(float(mean_eff_base), 2),
+        "mean_sigma_1m_bp": round(float(mean_sig_1m), 2),
         "elapsed_s": elapsed,
         "equity": round(float(equity), 4),
         "position": round(float(pos), 4),
@@ -425,6 +501,7 @@ def main():
     ap.add_argument("--sweep", action="store_true", help="Run 5 standard wide-quote scenarios in one pass")
     ap.add_argument("--sweep-ab", action="store_true", help="Run 6 A (one-sided skew) vs B (cost-basis floor) scenarios")
     ap.add_argument("--sweep-oos", action="store_true", help="Run 4 OOS scenarios: 16bp zero-skew, A2, A3, B3")
+    ap.add_argument("--sweep-v2", action="store_true", help="Run 6 Upgrade-2 scenarios: adaptive vol + cost-lock safety valve")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
@@ -441,7 +518,30 @@ def main():
     if not f0:
         raise FileNotFoundError(f"No .npz for {args.symbol} under {args.npz_dir}")
 
-    if args.sweep_oos:
+    if args.sweep_v2:
+        # 6 controlled Upgrade-2 scenarios on 133.2h pure depth@0ms dataset
+        v2_specs = [
+            # (label, base_bp, skew_bp, floor_bp, mp_bp, vol_k, min_bp, max_bp, floor_ratio, decay_s, max_hold_s, mae_bp)
+            ("V2_1_adapt_zerosk",   16.0, 0.0,  0.0, -1.0, 0.75, 10.0, 20.0, 0.00,    0.0,     0.0,   0.0),
+            ("V2_2_adapt_A2_sk1",   16.0, 1.0, 10.0, -1.0, 0.75, 10.0, 20.0, 1.00,    0.0,     0.0,   0.0),
+            ("V2_3_adapt_A3_sk15",  16.0, 1.5, 10.0, -1.0, 0.75, 10.0, 20.0, 0.75,    0.0,     0.0,   0.0),
+            ("V2_4_B3_valve_only",  16.0, 3.0, 12.0,  2.0, 0.00, 10.0, 20.0, 0.00, 1800.0, 14400.0, 150.0),
+            ("V2_5_adapt_B3_valve", 16.0, 1.5, 10.0,  2.0, 0.75, 10.0, 20.0, 0.75, 1800.0, 14400.0, 150.0),
+            ("V2_6_adapt_B2_valve", 16.0, 1.0, 10.0,  2.0, 0.75, 10.0, 20.0, 1.00, 1800.0, 14400.0, 200.0),
+        ]
+        runs = []
+        for lbl, b_bp, sk_bp, fl_bp, mp_bp, vk, mnb, mxb, flr, dec_s, mh_s, mae in v2_specs:
+            runs.append(run_one(
+                f0, f1, args.tick_size, args.lot_size, args.order_qty,
+                base_bp=b_bp, skew_bp=sk_bp, floor_bp=fl_bp,
+                max_units=args.max_units, reprice_ticks=args.reprice_ticks,
+                basis_tau_s=args.basis_tau, min_profit_bp=mp_bp,
+                vol_k=vk, min_bp=mnb, max_bp=mxb, floor_ratio=flr,
+                lock_decay_start_s=dec_s, lock_max_hold_s=mh_s, lock_mae_bp=mae,
+                custom_label=lbl,
+            ))
+        scenarios = None
+    elif args.sweep_oos:
         # Strict OOS validation (zero parameter retuning): 16bp zero-skew, A2, A3, B3
         scenarios = [
             (16.0, 0.0,  0.0, -1.0),  # Baseline: d=16bp zero-skew
@@ -470,14 +570,15 @@ def main():
     else:
         scenarios = [(args.base_bp, args.skew_bp, args.floor_bp, args.min_profit_bp)]
 
-    runs = []
-    for base_bp, skew_bp, floor_bp, mp_bp in scenarios:
-        runs.append(run_one(
-            f0, f1, args.tick_size, args.lot_size, args.order_qty,
-            base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
-            max_units=args.max_units, reprice_ticks=args.reprice_ticks,
-            basis_tau_s=args.basis_tau, min_profit_bp=mp_bp,
-        ))
+    if scenarios is not None:
+        runs = []
+        for base_bp, skew_bp, floor_bp, mp_bp in scenarios:
+            runs.append(run_one(
+                f0, f1, args.tick_size, args.lot_size, args.order_qty,
+                base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
+                max_units=args.max_units, reprice_ticks=args.reprice_ticks,
+                basis_tau_s=args.basis_tau, min_profit_bp=mp_bp,
+            ))
 
     report = {
         "status": "complete",
