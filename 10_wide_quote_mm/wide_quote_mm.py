@@ -99,6 +99,12 @@ def run_wide_quote_hbt(
     radar_min_n=5,             # Minimum settled fills before trusting a level
     radar_thresh_bp=2.0,       # Minimum rolling Net Markout (bps) to classify level as safe
     radar_eval_every=600,      # Re-evaluate chosen boundary every 60s (600 * 100ms)
+    scale_mode=0,              # 0=legacy/fixed, 1=Layer1(half_spr+mult*max(fast,slow)), 2=Layer1+Layer2(4h dynamic Table2/1)
+    base_mult=1.0,             # Initial / fixed multiplier for scale_mode 1 & 2
+    vol_fast_tau_s=60.0,       # Fast volatility EWMA time constant (seconds)
+    dyn_window_min=240,        # Rolling window in minutes for Layer 2 Table 2/1 (max 240)
+    dyn_min_fills=4,           # Min settled virtual fills in window to trust a multiplier level
+    dyn_pad_bp=2.0,            # Required safety cushion (bp) on min(MO_10s, MO_60s)
 ):
     step_s = step_ns * 1e-9
     alpha_ema = 1.0 - math.exp(-step_s / basis_tau_s) if (use_ref and basis_tau_s > 0.0) else 0.0
@@ -126,11 +132,21 @@ def run_wide_quote_hbt(
     vol_sample_every = 100  # 10s
     vol_dt_s = vol_sample_every * step_s
     alpha_vol = 1.0 - math.exp(-vol_dt_s / vol_tau_s) if vol_tau_s > 0.0 else 0.0
+    alpha_fast = 1.0 - math.exp(-vol_dt_s / vol_fast_tau_s) if vol_fast_tau_s > 0.0 else 1.0
+    alpha_spr = 1.0 - math.exp(-step_s / 60.0)
     prev_vol_px = np.nan
     init_sig = (base_bp / vol_k) if vol_k > 0.0 else 15.0
     ewma_var_1m = init_sig * init_sig
+    ewma_var_fast = 0.25
+    ewma_var_slow = 0.25
+    wu_var_sum = 0.0
+    wu_var_n = 0
+    ema_half_spr_bp = np.nan
     sum_eff_base_bp = 0.0
     sum_sigma_1m = 0.0
+    sum_half_spr_bp = 0.0
+    sum_sig_eff = 0.0
+    sum_mult = 0.0
     # Causal Online Virtual-Table-2 Radar state (7 fixed candidate distances in bps)
     K_RADAR = 7
     probe_grid = np.array([8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0], dtype=np.float64)
@@ -159,13 +175,46 @@ def run_wide_quote_hbt(
     eff_1m_buf = np.zeros(EFF_CAP, dtype=np.float64)
     eff_1m_n = 0
 
+    # Layer 2 Scale-Free Dynamic Table 2 + Table 1 state
+    K_MULT = 6
+    mult_grid = np.array([0.6, 0.8, 1.0, 1.25, 1.6, 2.0], dtype=np.float64)
+    m_smooth = base_mult
+    chosen_m_k = 2  # index of 1.0
+    mult_dist_steps = np.zeros(K_MULT, dtype=np.int64)
+    mult_settled_n = np.zeros(K_MULT, dtype=np.int64)
+    mv_bid_t = np.zeros(K_MULT, dtype=np.int64)
+    mv_ask_t = np.zeros(K_MULT, dtype=np.int64)
+    mv_hb = np.zeros(K_MULT, dtype=np.int8)
+    mv_ha = np.zeros(K_MULT, dtype=np.int8)
+    mv_last_b = np.full(K_MULT, -1000, dtype=np.int64)
+    mv_last_a = np.full(K_MULT, -1000, dtype=np.int64)
+    M_CAP = 2048
+    M_MASK = M_CAP - 1
+    mf_step = np.zeros((K_MULT, M_CAP), dtype=np.int64)
+    mf_side = np.zeros((K_MULT, M_CAP), dtype=np.int8)
+    mf_px = np.zeros((K_MULT, M_CAP), dtype=np.float64)
+    mf_mo10 = np.zeros((K_MULT, M_CAP), dtype=np.float64)
+    mf_head = np.zeros(K_MULT, dtype=np.int64)
+    mf_mid = np.zeros(K_MULT, dtype=np.int64)
+    mf_tail = np.zeros(K_MULT, dtype=np.int64)
+    eff_bkt = dyn_window_min if dyn_window_min <= 240 else 240
+    if eff_bkt < 10:
+        eff_bkt = 10
+    b_fills = np.zeros((240, K_MULT), dtype=np.int64)
+    b_mo10 = np.zeros((240, K_MULT), dtype=np.float64)
+    b_mo60 = np.zeros((240, K_MULT), dtype=np.float64)
+    b_t1_hit = np.zeros((240, K_MULT), dtype=np.int64)
+    b_t1_tot = np.zeros(240, dtype=np.int64)
+    b_secs = np.zeros(240, dtype=np.float64)
+    b_idx = 0
+
     while hbt.elapse(step_ns) == 0:
         hbt.clear_inactive_orders(0)
         depth = hbt.depth(0)
         bb = depth.best_bid_tick
         ba = depth.best_ask_tick
         if bb <= 0 or ba <= bb or ba >= 1_000_000_000:
-            if radar_on:
+            if radar_on or scale_mode == 2:
                 hbt.clear_last_trades(0)
             continue
 
@@ -175,7 +224,7 @@ def run_wide_quote_hbt(
             rbb = rdepth.best_bid_tick
             rba = rdepth.best_ask_tick
             if rbb <= 0 or rba <= rbb or rba >= 1_000_000_000:
-                if radar_on:
+                if radar_on or scale_mode == 2:
                     hbt.clear_last_trades(0)
                 continue
             ref_mid_px = 0.5 * (rbb + rba) * ref_tick_size
@@ -189,13 +238,191 @@ def run_wide_quote_hbt(
             fair_px = raw_mid_px
 
         step += 1
+        if scale_mode > 0:
+            inst_half_spr_bp = 0.5 * (ba - bb) * tick_size / raw_mid_px * 1e4
+            if not math.isfinite(ema_half_spr_bp):
+                ema_half_spr_bp = inst_half_spr_bp
+                prov_v = (2.0 * ema_half_spr_bp) * (2.0 * ema_half_spr_bp)
+                if prov_v < 0.25:
+                    prov_v = 0.25
+                ewma_var_fast = prov_v
+                ewma_var_slow = prov_v
+            else:
+                ema_half_spr_bp = (1.0 - alpha_spr) * ema_half_spr_bp + alpha_spr * inst_half_spr_bp
+
         if step % vol_sample_every == 0:
             if math.isfinite(prev_vol_px) and prev_vol_px > 0.0 and fair_px > 0.0:
                 r_bp = math.log(fair_px / prev_vol_px) * 1e4
                 var_1m_sample = (60.0 / vol_dt_s) * r_bp * r_bp
-                ewma_var_1m = (1.0 - alpha_vol) * ewma_var_1m + alpha_vol * var_1m_sample
+                if scale_mode == 0:
+                    ewma_var_1m = (1.0 - alpha_vol) * ewma_var_1m + alpha_vol * var_1m_sample
+                else:
+                    if step <= warmup_steps:
+                        wu_var_sum += var_1m_sample
+                        wu_var_n += 1
+                        v_init = wu_var_sum / wu_var_n
+                        if v_init < 0.25:
+                            v_init = 0.25
+                        ewma_var_fast = v_init
+                        ewma_var_slow = v_init
+                    else:
+                        ewma_var_fast = (1.0 - alpha_fast) * ewma_var_fast + alpha_fast * var_1m_sample
+                        ewma_var_slow = (1.0 - alpha_vol) * ewma_var_slow + alpha_vol * var_1m_sample
             prev_vol_px = fair_px
-        if radar_on:
+
+        sig_fast = math.sqrt(ewma_var_fast) if ewma_var_fast > 0.0 else 0.5
+        sig_slow = math.sqrt(ewma_var_slow) if ewma_var_slow > 0.0 else 0.5
+        sig_eff = sig_fast if sig_fast > sig_slow else sig_slow
+
+        if scale_mode == 2:
+            # 1. Scan trades in elapsed 100ms & update Table 1 penetration stats
+            max_buy_px = -1.0
+            min_sell_px = 1e30
+            trds = hbt.last_trades(0)
+            for ti in range(len(trds)):
+                tr = trds[ti]
+                is_buy = (tr.ev & BUY_EVENT) == BUY_EVENT
+                if is_buy:
+                    if tr.px > max_buy_px:
+                        max_buy_px = tr.px
+                else:
+                    if tr.px < min_sell_px:
+                        min_sell_px = tr.px
+                if step >= warmup_steps and fair_px > 0.0 and math.isfinite(ema_half_spr_bp):
+                    pen_bp = ((tr.px - fair_px) if is_buy else (fair_px - tr.px)) / fair_px * 1e4
+                    if pen_bp > 0.0:
+                        b_t1_tot[b_idx] += 1
+                        for k in range(K_MULT):
+                            if pen_bp >= ema_half_spr_bp + mult_grid[k] * sig_eff:
+                                b_t1_hit[b_idx, k] += 1
+            hbt.clear_last_trades(0)
+
+            # 2. Detect deadband-respecting virtual fills (strict trade-through + 1s cooldown)
+            if min_sell_px < 1e29 or max_buy_px > 0.0:
+                for k in range(K_MULT):
+                    if mv_hb[k] == 1 and min_sell_px < mv_bid_t[k] * tick_size - 1e-12 and (step - mv_last_b[k]) >= 10:
+                        if mf_tail[k] - mf_head[k] < M_CAP:
+                            sl = mf_tail[k] & M_MASK
+                            mf_step[k, sl] = step
+                            mf_side[k, sl] = 1
+                            mf_px[k, sl] = mv_bid_t[k] * tick_size
+                            mf_mo10[k, sl] = 0.0
+                            mf_tail[k] += 1
+                        mv_last_b[k] = step
+                        mv_hb[k] = 0
+                    if mv_ha[k] == 1 and max_buy_px > mv_ask_t[k] * tick_size + 1e-12 and (step - mv_last_a[k]) >= 10:
+                        if mf_tail[k] - mf_head[k] < M_CAP:
+                            sl = mf_tail[k] & M_MASK
+                            mf_step[k, sl] = step
+                            mf_side[k, sl] = -1
+                            mf_px[k, sl] = mv_ask_t[k] * tick_size
+                            mf_mo10[k, sl] = 0.0
+                            mf_tail[k] += 1
+                        mv_last_a[k] = step
+                        mv_ha[k] = 0
+
+            # 3. Advance +10s checkpoint pointer and +60s settlement pointer (100% causal)
+            for k in range(K_MULT):
+                while mf_mid[k] < mf_tail[k]:
+                    sl = mf_mid[k] & M_MASK
+                    if mf_step[k, sl] + 100 > step:
+                        break
+                    fp = mf_px[k, sl]
+                    if fp > 0.0:
+                        mf_mo10[k, sl] = ((fair_px - fp) if mf_side[k, sl] == 1 else (fp - fair_px)) / fp * 1e4
+                    mf_mid[k] += 1
+                while mf_head[k] < mf_mid[k]:
+                    sl = mf_head[k] & M_MASK
+                    if mf_step[k, sl] + 600 > step:
+                        break
+                    fp = mf_px[k, sl]
+                    if fp > 0.0 and step >= warmup_steps:
+                        mo60 = ((fair_px - fp) if mf_side[k, sl] == 1 else (fp - fair_px)) / fp * 1e4
+                        b_fills[b_idx, k] += 1
+                        b_mo10[b_idx, k] += mf_mo10[k, sl]
+                        b_mo60[b_idx, k] += mo60
+                        mult_settled_n[k] += 1
+                    mf_head[k] += 1
+
+            # 4. Refresh deadband-respecting virtual quotes
+            if math.isfinite(ema_half_spr_bp) and fair_px > 0.0:
+                for k in range(K_MULT):
+                    dk_bp = ema_half_spr_bp + mult_grid[k] * sig_eff
+                    w_vb = int(math.floor((fair_px * (1.0 - dk_bp * 1e-4)) / tick_size))
+                    w_va = int(math.ceil((fair_px * (1.0 + dk_bp * 1e-4)) / tick_size))
+                    if w_vb > bb:
+                        w_vb = bb
+                    if w_va < ba:
+                        w_va = ba
+                    if mv_hb[k] == 0 or abs(mv_bid_t[k] - w_vb) > reprice_ticks:
+                        mv_bid_t[k] = w_vb
+                        mv_hb[k] = 1
+                    if mv_ha[k] == 0 or abs(mv_ask_t[k] - w_va) > reprice_ticks:
+                        mv_ask_t[k] = w_va
+                        mv_ha[k] = 1
+
+            # 5. Accumulate active bucket time & re-evaluate every 60s
+            if step >= warmup_steps:
+                b_secs[b_idx] += step_s
+            if step > warmup_steps and (step - warmup_steps) % 600 == 0:
+                tot_secs = 0.0
+                tot_t1 = 0
+                for bi in range(eff_bkt):
+                    tot_secs += b_secs[bi]
+                    tot_t1 += b_t1_tot[bi]
+                any_mature = False
+                max_tox_k = -1
+                best_k = -1
+                best_score = -1.0
+                for k in range(K_MULT):
+                    tf = 0
+                    tm10 = 0.0
+                    tm60 = 0.0
+                    for bi in range(eff_bkt):
+                        tf += b_fills[bi, k]
+                        tm10 += b_mo10[bi, k]
+                        tm60 += b_mo60[bi, k]
+                    if tf >= dyn_min_fills:
+                        any_mature = True
+                        m10 = tm10 / tf
+                        m60 = tm60 / tf
+                        mo_net = m10 if m10 < m60 else m60
+                        if mo_net > dyn_pad_bp:
+                            denom_s = tot_secs if tot_secs > 1.0 else 1.0
+                            sc = (tf / denom_s) * (mo_net - dyn_pad_bp)
+                            if sc > best_score:
+                                best_score = sc
+                                best_k = k
+                        else:
+                            max_tox_k = k
+                if best_k >= 0:
+                    chosen_m_k = best_k
+                elif any_mature:
+                    nxt = max_tox_k + 1
+                    chosen_m_k = nxt if nxt < K_MULT else (K_MULT - 1)
+                elif tot_t1 >= 50:
+                    picked_t1 = K_MULT - 1
+                    for k in range(1, K_MULT):
+                        th = 0
+                        for bi in range(eff_bkt):
+                            th += b_t1_hit[bi, k]
+                        if (th / float(tot_t1)) <= 0.05:
+                            picked_t1 = k
+                            break
+                    chosen_m_k = picked_t1
+                else:
+                    chosen_m_k = 2
+                m_smooth = 0.8 * m_smooth + 0.2 * mult_grid[chosen_m_k]
+                b_idx = (b_idx + 1) % eff_bkt
+                for k in range(K_MULT):
+                    b_fills[b_idx, k] = 0
+                    b_mo10[b_idx, k] = 0.0
+                    b_mo60[b_idx, k] = 0.0
+                    b_t1_hit[b_idx, k] = 0
+                b_t1_tot[b_idx] = 0
+                b_secs[b_idx] = 0.0
+
+        elif radar_on:
             # A. Detect virtual fills from trades in the elapsed 100ms against PREVIOUS step's virtual quotes
             if v_have:
                 max_buy_px = -1.0
@@ -331,18 +558,32 @@ def run_wide_quote_hbt(
         allow_b = q < max_units - 1e-6
         allow_a = q > -max_units + 1e-6
 
-        sigma_1m = math.sqrt(ewma_var_1m) if ewma_var_1m > 0.0 else 0.0
-        if radar_on:
-            eff_base_bp = radar_chosen_bp
-            radar_dist_steps[radar_chosen_k] += 1
-        elif vol_k > 0.0:
-            eff_base_bp = vol_k * sigma_1m
-            if eff_base_bp < min_bp:
-                eff_base_bp = min_bp
-            elif eff_base_bp > max_bp:
-                eff_base_bp = max_bp
+        if scale_mode == 1:
+            eff_base_bp = ema_half_spr_bp + base_mult * sig_eff
+            sum_mult += base_mult
+            sum_half_spr_bp += ema_half_spr_bp
+            sum_sig_eff += sig_eff
+            sigma_1m = sig_slow
+        elif scale_mode == 2:
+            eff_base_bp = ema_half_spr_bp + m_smooth * sig_eff
+            mult_dist_steps[chosen_m_k] += 1
+            sum_mult += m_smooth
+            sum_half_spr_bp += ema_half_spr_bp
+            sum_sig_eff += sig_eff
+            sigma_1m = sig_slow
         else:
-            eff_base_bp = base_bp
+            sigma_1m = math.sqrt(ewma_var_1m) if ewma_var_1m > 0.0 else 0.0
+            if radar_on:
+                eff_base_bp = radar_chosen_bp
+                radar_dist_steps[radar_chosen_k] += 1
+            elif vol_k > 0.0:
+                eff_base_bp = vol_k * sigma_1m
+                if eff_base_bp < min_bp:
+                    eff_base_bp = min_bp
+                elif eff_base_bp > max_bp:
+                    eff_base_bp = max_bp
+            else:
+                eff_base_bp = base_bp
         eff_floor_bp = (eff_base_bp * floor_ratio) if floor_ratio > 0.0 else floor_bp
         sum_eff_base_bp += eff_base_bp
         sum_sigma_1m += sigma_1m
@@ -451,6 +692,9 @@ def run_wide_quote_hbt(
     valve_unlock_pct = 100.0 * valve_unlock_steps / steps_active if steps_active > 0 else 0.0
     mean_eff_base = sum_eff_base_bp / steps_active if steps_active > 0 else base_bp
     mean_sig_1m = sum_sigma_1m / steps_active if steps_active > 0 else 0.0
+    mean_half_spr = sum_half_spr_bp / steps_active if (scale_mode > 0 and steps_active > 0) else 0.0
+    mean_sig_eff = sum_sig_eff / steps_active if (scale_mode > 0 and steps_active > 0) else 0.0
+    mean_mult = sum_mult / steps_active if (scale_mode > 0 and steps_active > 0) else 0.0
     radar_final_mo = np.zeros(K_RADAR, dtype=np.float64)
     for k in range(K_RADAR):
         n_k = mo_cnt[k] if mo_cnt[k] < r_win else r_win
@@ -459,12 +703,28 @@ def run_wide_quote_hbt(
             for j in range(n_k):
                 s_mo += mo_buf[k, j]
             radar_final_mo[k] = s_mo / n_k
+    mult_final_mo = np.zeros(K_MULT, dtype=np.float64)
+    if scale_mode == 2:
+        for k in range(K_MULT):
+            tf = 0
+            tm10 = 0.0
+            tm60 = 0.0
+            for bi in range(eff_bkt):
+                tf += b_fills[bi, k]
+                tm10 += b_mo10[bi, k]
+                tm60 += b_mo60[bi, k]
+            if tf > 0:
+                m10 = tm10 / tf
+                m60 = tm60 / tf
+                mult_final_mo[k] = m10 if m10 < m60 else m60
     return (
         equity, st.position, st.trading_value, st.fee, st.num_trades,
         max_abs_pos, n_submits, n_cancels, cap_long_pct, cap_short_pct,
         mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
         mean_eff_base, mean_sig_1m, rank_hist,
         probe_grid, radar_dist_steps, mo_cnt, radar_final_mo, eff_1m_buf[:eff_1m_n],
+        mean_half_spr, mean_sig_eff, mean_mult,
+        mult_grid, mult_dist_steps, mult_settled_n, mult_final_mo,
     )
 
 
@@ -554,6 +814,8 @@ def run_one(
     radar_on=False, radar_horizon_s=60.0, radar_win=20, radar_min_n=5, radar_thresh_bp=2.0,
     custom_label="",
     ref_tick_size=None,
+    scale_mode=0, base_mult=1.0, vol_fast_tau_s=60.0,
+    dyn_window_min=240, dyn_min_fills=4, dyn_pad_bp=2.0,
 ):
     t0 = time.time()
     r_tick = float(ref_tick_size) if ref_tick_size is not None else float(tick_size)
@@ -584,6 +846,8 @@ def run_one(
         mean_b_dist, mean_a_dist, cost_lock_pct, valve_unlock_pct,
         mean_eff_base, mean_sig_1m, rank_hist,
         probe_grid, radar_dist_steps, mo_cnt, radar_final_mo, eff_1m_arr,
+        mean_half_spr, mean_sig_eff, mean_mult,
+        mult_grid, mult_dist_steps, mult_settled_n, mult_final_mo,
     ) = run_wide_quote_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty,
         base_bp=base_bp, skew_bp=skew_bp, floor_bp=floor_bp,
@@ -596,6 +860,10 @@ def run_one(
         lock_mae_bp=lock_mae_bp,
         radar_on=radar_on, radar_horizon_s=radar_horizon_s, radar_win=radar_win,
         radar_min_n=radar_min_n, radar_thresh_bp=radar_thresh_bp,
+        scale_mode=int(scale_mode), base_mult=float(base_mult),
+        vol_fast_tau_s=float(vol_fast_tau_s),
+        dyn_window_min=int(dyn_window_min), dyn_min_fills=int(dyn_min_fills),
+        dyn_pad_bp=float(dyn_pad_bp),
     )
     hbt.close()
     rec = recorder.get(0)
@@ -630,6 +898,18 @@ def run_one(
         "valve_unlock_pct": round(float(valve_unlock_pct), 2),
         "mean_eff_base_bp": round(float(mean_eff_base), 2),
         "mean_sigma_1m_bp": round(float(mean_sig_1m), 2),
+        "scale_mode": int(scale_mode),
+        "mean_half_spr_bp": round(float(mean_half_spr), 2),
+        "mean_sig_eff_bp": round(float(mean_sig_eff), 2),
+        "mean_mult": round(float(mean_mult), 3),
+        "mult_dist_pct": {
+            f"{mult_grid[k]:g}x": round(100.0 * float(mult_dist_steps[k]) / max(1.0, float(np.sum(mult_dist_steps))), 2)
+            for k in range(len(mult_grid))
+        } if scale_mode == 2 else {},
+        "mult_level_stats": {
+            f"{mult_grid[k]:g}x": {"settled_n": int(mult_settled_n[k]), "final_mo_bp": round(float(mult_final_mo[k]), 2)}
+            for k in range(len(mult_grid))
+        } if scale_mode == 2 else {},
         "radar_on": bool(radar_on),
         "radar_thresh_bp": radar_thresh_bp,
         "radar_dist_pct": {
@@ -640,7 +920,7 @@ def run_one(
             f"{int(probe_grid[k])}bp": {"settled_n": int(mo_cnt[k]), "final_mo_bp": round(float(radar_final_mo[k]), 2)}
             for k in range(len(probe_grid))
         } if radar_on else {},
-        "eff_d_1m": [round(float(x), 1) for x in eff_1m_arr.tolist()] if radar_on else [],
+        "eff_d_1m": [round(float(x), 1) for x in eff_1m_arr.tolist()] if (radar_on or scale_mode > 0) else [],
         "elapsed_s": elapsed,
         "equity": round(float(equity), 4),
         "position": round(float(pos), 4),
@@ -664,6 +944,7 @@ def run_one(
     }
     print(
         f"[{label}] eq={res['equity']:+.2f} USDC ({res['bps_per_turnover']:+.2f} bps) | "
+        f"eff_d={res['mean_eff_base_bp']:.1f}bp (m={res['mean_mult']:.2f}) | "
         f"trades={res['num_trades']} | cap=({res['cap_long_pct']:.1f}%/{res['cap_short_pct']:.1f}%) | "
         f"rank=({res['level_ranks']['live_bid']['mean']}/{res['level_ranks']['live_ask']['mean']}) | {elapsed}s",
         flush=True,
@@ -692,6 +973,7 @@ def main():
     ap.add_argument("--sweep-v2", action="store_true", help="Run 6 Upgrade-2 scenarios: adaptive vol + cost-lock safety valve")
     ap.add_argument("--sweep-radar", action="store_true", help="Run 6 causal Online Virtual-Table-2 dynamic toxic-zone radar scenarios")
     ap.add_argument("--sweep-r6-multi", action="store_true", help="Run exact R6 across comma-separated USDC/USDT pairs normalized to $10/order")
+    ap.add_argument("--sweep-adaptive-ab", action="store_true", help="Run 3-arm scale-free adaptive A/B (fix_16bp vs Layer1 vs Layer1+2) across comma-separated pairs")
     ap.add_argument("--latency-ms", type=float, default=1.0, help="One-way order entry/response latency in ms (RTT = 2x)")
     ap.add_argument("--latency-list", type=str, default="", help="Comma-separated one-way latencies in ms for --sweep-r6-multi (e.g. '1,5,20,50')")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
@@ -717,6 +999,84 @@ def main():
         "WLFIUSDC":     (1e-5, 1.0),   # 1e-5 during 2026-12-06..12-12 (changed to 1e-6 on 2026-12-16)
         "BIOUSDC":      (1e-5, 1.0),
     }
+
+    if args.sweep_adaptive_ab:
+        sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
+        ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
+        lat_ns = int(round(float(args.latency_ms) * 1_000_000))
+        arms = [
+            ("fix_16bp",          0, 1.0),
+            ("layer1_vol_spr",    1, 1.0),
+            ("layer12_dyn_table", 2, 1.0),
+        ]
+        runs = []
+        for idx, sym_u in enumerate(sym_list):
+            ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
+            f0_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_u.lower() in p.name.lower())
+            f1_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_u.lower() in p.name.lower()) if ref_u else None
+            if not f0_s:
+                raise FileNotFoundError(f"No .npz for {sym_u} under {args.npz_dir}")
+            spec_t_sz, l_sz = PAIR_SPECS.get(sym_u, (args.tick_size, args.lot_size))
+            t_sz = infer_tick_size(f0_s[0], spec_t_sz)
+            if abs(t_sz - spec_t_sz) > 1e-12:
+                print(f"[TICK_AUTOFIX] {sym_u}: spec={spec_t_sz:g} -> npz={t_sz:g}", flush=True)
+            ref_t_sz = infer_tick_size(f1_s[0], t_sz) if f1_s else t_sz
+            arr0 = np.load(f0_s[0])["data"]
+            valid_px = arr0["px"][arr0["px"] > 0.0]
+            first_px = float(valid_px[0]) if len(valid_px) > 0 else 1.0
+            tick_bp = round(1e4 * t_sz / first_px, 3)
+            raw_qty = 10.0 / first_px
+            o_qty = max(l_sz, round(round(raw_qty / l_sz) * l_sz, 8))
+            rp_t = max(1, int(round(0.5e-4 * first_px / t_sz)))
+            print(
+                f"=== ADAPTIVE A/B [{sym_u} / {ref_u}] files={len(f0_s)}/{len(f1_s) if f1_s else 0} "
+                f"px0={first_px:.6g} tick={t_sz:g} ({tick_bp:.2f}bp) qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t ===",
+                flush=True,
+            )
+            for arm_name, s_mode, b_mult in arms:
+                r_one = run_one(
+                    f0_s, f1_s, t_sz, l_sz, o_qty,
+                    base_bp=16.0, skew_bp=0.5, floor_bp=16.0,
+                    max_units=args.max_units, reprice_ticks=rp_t,
+                    basis_tau_s=args.basis_tau, latency_ns=lat_ns,
+                    min_profit_bp=2.0,
+                    floor_ratio=1.0,
+                    lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
+                    radar_on=False,
+                    custom_label=f"{arm_name}_{sym_u}",
+                    ref_tick_size=ref_t_sz,
+                    scale_mode=s_mode,
+                    base_mult=b_mult,
+                )
+                r_one["arm"] = arm_name
+                r_one["symbol"] = sym_u
+                r_one["ref_symbol"] = ref_u
+                r_one["tick_size"] = t_sz
+                r_one["ref_tick_size"] = ref_t_sz
+                r_one["tick_bp"] = tick_bp
+                r_one["lot_size"] = l_sz
+                r_one["order_qty"] = o_qty
+                r_one["first_px"] = round(first_px, 6)
+                r_one["reprice_ticks"] = rp_t
+                r_one["num_npz_files"] = len(f0_s)
+                runs.append(r_one)
+        report = {
+            "status": "complete",
+            "mode": "sweep_adaptive_ab",
+            "config": {
+                "symbols": sym_list,
+                "ref_symbols": ref_list,
+                "max_units": args.max_units,
+                "basis_tau_s": args.basis_tau,
+                "one_way_latency_ms": float(args.latency_ms),
+                "arms": [{"arm": a, "scale_mode": m, "base_mult": bm} for a, m, bm in arms],
+            },
+            "runs": runs,
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"WROTE {args.out_json} ({os.path.getsize(args.out_json)} bytes)", flush=True)
+        return
 
     if args.sweep_r6_multi:
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
