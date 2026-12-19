@@ -657,6 +657,7 @@ def run_backtest_from_npz(
     equal_weight=False,
     fit_from_touch=False,
     include_zero=False,
+    min_half_ticks=1.0,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -698,6 +699,7 @@ def run_backtest_from_npz(
     ) = run_asymmetric_glft_hbt(
         hbt, tick_size=tick_size, order_qty=order_qty, gamma=gamma,
         max_units=max_units, grid_ticks=grid_ticks, allow_inside=allow_inside,
+        min_half_ticks=float(min_half_ticks),
         recorder=recorder.recorder if recorder is not None else None,
         record_every=record_every,
         step_ns=int(round(step_ms * 1_000_000)),
@@ -847,6 +849,8 @@ def _cli():
     ap.add_argument("--sweep-touch-ab", action="store_true", help="Single-factor test on frozen B1 (2h OLS, g=1): C1 no-inside vs C2 quote-from-touch")
     ap.add_argument("--sweep-fit-touch", action="store_true", help="Single-factor test: add fit_from_touch on top of 2h OLS, g=1, quote_from_touch")
     ap.add_argument("--sweep-fit-touch-relaxed", action="store_true", help="Test relaxed thresholds (0-tick included, min_bins=2, min_count=3) on fit_from_touch")
+    ap.add_argument("--sweep-coarse-min-half", action="store_true", help="Single-factor sweep of min_half_ticks on profitable coarse-tick baseline")
+    ap.add_argument("--min-half-ticks", type=float, default=1.0, help="Lower clamp for per-side half-spread in ticks")
     ap.add_argument("--maker-fee", type=float, default=0.0)
     ap.add_argument("--taker-fee", type=float, default=0.0005)
     ap.add_argument("--latency-ms", type=float, default=1.0)
@@ -873,7 +877,7 @@ def _cli():
         print(f"SLIM ASYMMETRIC GLFT OK | HAS_HBT={HAS_HBT} | HYPE q=0: db={hb2:.2f}t, da={ha2:.2f}t")
         return
 
-    if args.sweep_fit_ab or args.sweep_touch_ab or args.sweep_fit_touch or args.sweep_fit_touch_relaxed:
+    if args.sweep_fit_ab or args.sweep_touch_ab or args.sweep_fit_touch or args.sweep_fit_touch_relaxed or args.sweep_coarse_min_half:
         import time
         LOT_SPECS = {
             "1000PEPEUSDC": 1.0, "ETHFIUSDC": 0.1, "CRVUSDC": 0.1,
@@ -884,26 +888,33 @@ def _cli():
         }
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
         ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
-        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc, allow_inside, quote_from_touch, fit_from_touch, min_count, min_bins, include_zero)
-        if args.sweep_fit_touch_relaxed:
+        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc, allow_inside, quote_from_touch, fit_from_touch, min_count, min_bins, include_zero, min_half_ticks)
+        if args.sweep_coarse_min_half:
             arms = [
-                ("fit_touch_relaxed", 72000, 6000, True, 1.0, False, True, True, 3, 2, True),
+                ("min_half_1.0",       72000, 6000, True, 1.0, False, False, False, 10, 3, False, 1.0),
+                ("min_half_0.5",       72000, 6000, True, 1.0, False, False, False, 10, 3, False, 0.5),
+                ("min_half_0.0",       72000, 6000, True, 1.0, False, False, False, 10, 3, False, 0.0),
+                ("min_half_unbounded", 72000, 6000, True, 1.0, False, False, False, 10, 3, False, -10.0),
+            ]
+        elif args.sweep_fit_touch_relaxed:
+            arms = [
+                ("fit_touch_relaxed", 72000, 6000, True, 1.0, False, True, True, 3, 2, True, 1.0),
             ]
         elif args.sweep_fit_touch:
             arms = [
-                ("fit_from_touch", 72000, 6000, True, 1.0, False, True, True, 10, 3, False),
+                ("fit_from_touch", 72000, 6000, True, 1.0, False, True, True, 10, 3, False, 1.0),
             ]
         elif args.sweep_touch_ab:
             arms = [
-                ("C1_no_inside",       72000, 6000, True, 1.0, False, False, False, 10, 3, False),
-                ("C2_quote_from_touch", 72000, 6000, True, 1.0, False, True,  False, 10, 3, False),
+                ("C1_no_inside",       72000, 6000, True, 1.0, False, False, False, 10, 3, False, 1.0),
+                ("C2_quote_from_touch", 72000, 6000, True, 1.0, False, True,  False, 10, 3, False, 1.0),
             ]
         else:
             arms = [
-                ("A_10m_WLS_g10",  6000,  6000, False, 10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
-                ("B1_2h_OLS_g1",  72000,  6000, True,   1.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
-                ("B2_2h_OLS_g5",  72000,  6000, True,   5.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
-                ("B3_2h_OLS_g10", 72000,  6000, True,  10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
+                ("A_10m_WLS_g10",  6000,  6000, False, 10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero, args.min_half_ticks),
+                ("B1_2h_OLS_g1",  72000,  6000, True,   1.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero, args.min_half_ticks),
+                ("B2_2h_OLS_g5",  72000,  6000, True,   5.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero, args.min_half_ticks),
+                ("B3_2h_OLS_g10", 72000,  6000, True,  10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero, args.min_half_ticks),
             ]
         all_runs = []
         for idx, sym_u in enumerate(sym_list):
@@ -923,14 +934,14 @@ def _cli():
             raw_qty = 10.0 / first_px
             o_qty = max(l_sz, round(round(raw_qty / l_sz) * l_sz, 8))
             notional = o_qty * first_px
-            grid_t = max(1.0, 0.5 / tick_bp)  # at least 1 real tick per bin (min 0.5bp for fine-tick coins)
             print(
                 f"=== GLFT FIT [{sym_u}/{ref_u}] px0={first_px:.6g} tick={t_sz:g} ({tick_bp:.2f}bp) "
-                f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t ({grid_t*tick_bp:.2f}bp) ===",
+                f"qty={o_qty:g} (~${notional:.2f}) ===",
                 flush=True,
             )
-            for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch, f_touch, m_cnt, m_bins, inc_z in arms:
+            for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch, f_touch, m_cnt, m_bins, inc_z, m_half in arms:
                 t0 = time.time()
+                grid_t = max(1.0, 0.5 / tick_bp) if f_touch else (0.5 / tick_bp)
                 g_tick = float(gamma_from_usdc(g_usdc, notional, t_sz, first_px))
                 res = run_backtest_from_npz(
                     npz_paths=f0, tick_size=t_sz, lot_size=l_sz, order_qty=o_qty,
@@ -940,6 +951,7 @@ def _cli():
                     maker_fee=args.maker_fee, taker_fee=args.taker_fee,
                     latency_ns=int(args.latency_ms * 1_000_000),
                     allow_inside=allow_in,
+                    min_half_ticks=m_half,
                     resample=args.resample,
                     ref_npz_paths=f1, ref_tick_size=r_t_sz, ref_lot_size=l_sz,
                     basis_tau_s=args.basis_tau, step_ms=args.step_ms,
@@ -961,6 +973,7 @@ def _cli():
                     "allow_inside": allow_in,
                     "quote_from_touch": q_touch,
                     "fit_from_touch": f_touch,
+                    "min_half_ticks": m_half,
                     "gamma_tick": round(g_tick, 8),
                     "tick_size": t_sz,
                     "tick_bp": round(tick_bp, 3),
@@ -1059,6 +1072,7 @@ def _cli():
         min_bins=args.min_bins,
         fit_from_touch=args.fit_from_touch,
         include_zero=args.include_zero,
+        min_half_ticks=args.min_half_ticks,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
