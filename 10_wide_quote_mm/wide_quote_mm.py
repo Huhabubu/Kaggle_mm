@@ -1373,8 +1373,8 @@ def run_one_shield(
         "mean_bid_dist_ticks": round(float(mean_b_dist), 2),
         "mean_ask_dist_ticks": round(float(mean_a_dist), 2),
         "level_ranks": {
-            "live_bid": _rank_summary(rank_hist[0]),
-            "live_ask": _rank_summary(rank_hist[1]),
+            "live_bid": summarize_rank_hist(rank_hist[0]),
+            "live_ask": summarize_rank_hist(rank_hist[1]),
         },
         "elapsed_s": elapsed,
         "hbt_stats_5m": _stats_to_dicts(stats),
