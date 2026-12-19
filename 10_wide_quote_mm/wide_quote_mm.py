@@ -834,6 +834,7 @@ def run_wide_quote_shield_hbt(
     stale_ms=250.0,          # External quote staleness cutoff in ms (thesis default 250ms)
     basis_win_s=600.0,       # Rolling time-weighted normal basis window (thesis default 600s)
     basis_step_s=5.0,        # Rolling basis update cadence (thesis default 5s)
+    timer_only_reconcile=False,  # True locks quote/refill cadence strictly to 100ms timer (exact R6 parity); only shield cancels run sub-ms
 ):
     """Event-driven Wide-Quote MM with Thesis Ch3.3-3.4 Cross-Market Lead-Lag Risk-Side Pause.
 
@@ -1135,8 +1136,11 @@ def run_wide_quote_shield_hbt(
                         n_cancels += 1
                         shield_cancels += 1
 
-            # Full quote / order reconciliation on: 100ms timer, signal state change, or order/pos event
-            if is_timer or sig_changed or pos_changed or (res0 == 3):
+            # Full quote / order reconciliation:
+            # - timer_only_reconcile=True: strictly every 100ms (exact R6 parity; only shield cancels are sub-ms)
+            # - timer_only_reconcile=False: also reconcile on signal/pos/order events
+            do_reconcile = is_timer if timer_only_reconcile else (is_timer or sig_changed or pos_changed or (res0 == 3))
+            if do_reconcile:
                 allow_b = (q < max_units - 1e-6) and (eff_sig >= 0)
                 allow_a = (q > -max_units + 1e-6) and (eff_sig <= 0)
 
@@ -1212,36 +1216,40 @@ def run_wide_quote_shield_hbt(
                     while next_rank_ns <= now_ts:
                         next_rank_ns += rank_step_ns
 
-                # Strict cancel-before-replace (thesis Ch3.4.4): track any live/pending order per side
-                has_any_b = False
-                has_any_a = False
+                # Order reconciliation: exact R6 parity when timer_only_reconcile=True, strict cancel-before-replace otherwise
+                have_b = False
+                have_a = False
                 vals = hbt.orders(0).values()
                 while vals.has_next():
                     o = vals.get()
                     if o.side == BUY:
-                        has_any_b = True
-                        if allow_b and abs(o.price_tick - want_b) <= reprice_ticks:
-                            pass
-                        elif o.cancellable:
-                            hbt.cancel(0, o.order_id, False)
-                            n_cancels += 1
-                            if eff_sig < 0:
-                                shield_cancels += 1
+                        if not timer_only_reconcile:
+                            have_b = True
+                        if allow_b and abs(o.price_tick - want_b) <= reprice_ticks and not have_b:
+                            have_b = True
+                        elif not (allow_b and abs(o.price_tick - want_b) <= reprice_ticks):
+                            if o.cancellable:
+                                hbt.cancel(0, o.order_id, False)
+                                n_cancels += 1
+                                if eff_sig < 0:
+                                    shield_cancels += 1
                     elif o.side == SELL:
-                        has_any_a = True
-                        if allow_a and abs(o.price_tick - want_a) <= reprice_ticks:
-                            pass
-                        elif o.cancellable:
-                            hbt.cancel(0, o.order_id, False)
-                            n_cancels += 1
-                            if eff_sig > 0:
-                                shield_cancels += 1
+                        if not timer_only_reconcile:
+                            have_a = True
+                        if allow_a and abs(o.price_tick - want_a) <= reprice_ticks and not have_a:
+                            have_a = True
+                        elif not (allow_a and abs(o.price_tick - want_a) <= reprice_ticks):
+                            if o.cancellable:
+                                hbt.cancel(0, o.order_id, False)
+                                n_cancels += 1
+                                if eff_sig > 0:
+                                    shield_cancels += 1
 
-                if allow_b and (not has_any_b) and want_b > 0:
+                if allow_b and (not have_b) and want_b > 0:
                     hbt.submit_buy_order(0, oid, want_b * tick_size, order_qty, GTX, LIMIT, False)
                     oid += 1
                     n_submits += 1
-                if allow_a and (not has_any_a) and want_a > 0:
+                if allow_a and (not have_a) and want_a > 0:
                     hbt.submit_sell_order(0, oid, want_a * tick_size, order_qty, GTX, LIMIT, False)
                     oid += 1
                     n_submits += 1
@@ -1298,7 +1306,7 @@ def run_one_shield(
     min_profit_bp=2.0,
     lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
     anchor_mode=1, shield_on=True, z_thresh=1.645, refresh_z=1.0, stale_ms=250.0,
-    warmup_s=600.0, custom_label="", ref_tick_size=None,
+    warmup_s=600.0, custom_label="", ref_tick_size=None, timer_only_reconcile=False,
 ):
     t0 = time.time()
     r_tick = float(ref_tick_size) if ref_tick_size is not None else float(tick_size)
@@ -1332,6 +1340,7 @@ def run_one_shield(
         lock_decay_start_s=lock_decay_start_s, lock_max_hold_s=lock_max_hold_s,
         lock_mae_bp=lock_mae_bp, anchor_mode=anchor_mode, shield_on=shield_on,
         z_thresh=z_thresh, refresh_z=refresh_z, stale_ms=stale_ms, warmup_s=warmup_s,
+        timer_only_reconcile=timer_only_reconcile,
     )
     rec = recorder.get(0)
     hbt.close()
@@ -1562,6 +1571,7 @@ def main():
     ap.add_argument("--sweep-adaptive-ab", action="store_true", help="Run 3-arm scale-free adaptive A/B (fix_16bp vs Layer1 vs Layer1+2) across comma-separated pairs")
     ap.add_argument("--sweep-thesis-shield", action="store_true", help="Run 7-arm thesis Ch3.3-3.4 event-driven USDT lead-lag risk-side pause A/B across comma-separated pairs")
     ap.add_argument("--z-thresh", type=float, default=1.645, help="Thesis signal z-score threshold (default 1.645)")
+    ap.add_argument("--sweep-thesis-clean", action="store_true", help="Clean single-variable 100ms-locked A/B: 16bp & 10bp x {no-shield, 1.645s, 3.0s}")
     ap.add_argument("--latency-ms", type=float, default=1.0, help="One-way order entry/response latency in ms (RTT = 2x)")
     ap.add_argument("--latency-list", type=str, default="", help="Comma-separated one-way latencies in ms for --sweep-r6-multi (e.g. '1,5,20,50')")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
@@ -1587,6 +1597,86 @@ def main():
         "WLFIUSDC":     (1e-5, 1.0),   # 1e-5 during 2026-12-06..12-12 (changed to 1e-6 on 2026-12-16)
         "BIOUSDC":      (1e-5, 1.0),
     }
+
+    if args.sweep_thesis_clean:
+        sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
+        ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
+        lat_ns = int(round(float(args.latency_ms) * 1_000_000))
+        # Strict single-variable symmetric grid (all 100ms-locked R6 cadence + USDT fair anchor)
+        # (arm_name, base_bp, shield_on, z_thresh)
+        arms = [
+            ("C0_16_R6_base",      16.0, False, 1.645),
+            ("C1_16_shield_1.65",  16.0, True,  1.645),
+            ("C2_16_shield_3.0",   16.0, True,  3.000),
+            ("C3_10_base",         10.0, False, 1.645),
+            ("C4_10_shield_1.65",  10.0, True,  1.645),
+            ("C5_10_shield_3.0",   10.0, True,  3.000),
+        ]
+        runs = []
+        for idx, sym_u in enumerate(sym_list):
+            ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
+            f0_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if sym_u.lower() in p.name.lower())
+            f1_s = sorted(str(p) for p in args.npz_dir.rglob("*.npz") if ref_u.lower() in p.name.lower()) if ref_u else None
+            if not f0_s or not f1_s:
+                raise FileNotFoundError(f"Missing .npz for {sym_u}/{ref_u} under {args.npz_dir}")
+            spec_t_sz, l_sz = PAIR_SPECS.get(sym_u, (args.tick_size, args.lot_size))
+            t_sz = infer_tick_size(f0_s[0], spec_t_sz)
+            ref_t_sz = infer_tick_size(f1_s[0], t_sz)
+            d0_arr = np.load(f0_s[0])["data"]
+            valid_px = d0_arr["px"][d0_arr["px"] > 0.0]
+            first_px = float(valid_px[0]) if len(valid_px) > 0 else 1.0
+            o_qty = max(l_sz, round((10.0 / first_px) / l_sz) * l_sz)
+            o_qty = float(f"{o_qty:.8f}")
+            rp_t = max(1, int(round(0.5e-4 * first_px / t_sz)))
+            print(
+                f"=== CLEAN THESIS SHIELD [{sym_u} / {ref_u}] files={len(f0_s)}/{len(f1_s)} "
+                f"px={first_px:.6g} tick={t_sz:g} (1t={t_sz/first_px*1e4:.2f}bp) qty={o_qty:g} rp_t={rp_t} ===",
+                flush=True,
+            )
+            for arm_name, b_bp, sh_on, z_thr in arms:
+                lbl = f"{sym_u}_{arm_name}"
+                r_one = run_one_shield(
+                    f0_s, f1_s, t_sz, l_sz, o_qty,
+                    base_bp=b_bp, skew_bp=0.5, floor_bp=b_bp,
+                    max_units=args.max_units, reprice_ticks=rp_t,
+                    basis_tau_s=args.basis_tau, latency_ns=lat_ns,
+                    min_profit_bp=2.0,
+                    lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
+                    anchor_mode=1, shield_on=sh_on,
+                    z_thresh=z_thr, refresh_z=1.0, stale_ms=250.0,
+                    warmup_s=600.0, custom_label=lbl, ref_tick_size=ref_t_sz,
+                    timer_only_reconcile=True,
+                )
+                r_one["symbol"] = sym_u
+                r_one["ref_symbol"] = ref_u
+                r_one["arm"] = arm_name
+                r_one["tick_size"] = t_sz
+                r_one["ref_tick_size"] = ref_t_sz
+                r_one["lot_size"] = l_sz
+                r_one["order_qty"] = o_qty
+                r_one["first_px"] = round(first_px, 6)
+                r_one["reprice_ticks"] = rp_t
+                r_one["num_npz_files"] = len(f0_s)
+                r_one["one_way_latency_ms"] = float(args.latency_ms)
+                runs.append(r_one)
+        report = {
+            "status": "complete",
+            "mode": "sweep_thesis_clean",
+            "config": {
+                "symbols": sym_list,
+                "ref_symbols": ref_list,
+                "max_units": args.max_units,
+                "basis_tau_s": args.basis_tau,
+                "latency_ms": float(args.latency_ms),
+                "timer_only_reconcile": True,
+                "arms": [a[0] for a in arms],
+            },
+            "runs": runs,
+        }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"WROTE {args.out_json} ({os.path.getsize(args.out_json)} bytes)", flush=True)
+        return
 
     if args.sweep_thesis_shield:
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
