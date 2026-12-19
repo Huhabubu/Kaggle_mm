@@ -692,6 +692,8 @@ def main():
     ap.add_argument("--sweep-v2", action="store_true", help="Run 6 Upgrade-2 scenarios: adaptive vol + cost-lock safety valve")
     ap.add_argument("--sweep-radar", action="store_true", help="Run 6 causal Online Virtual-Table-2 dynamic toxic-zone radar scenarios")
     ap.add_argument("--sweep-r6-multi", action="store_true", help="Run exact R6 across comma-separated USDC/USDT pairs normalized to $10/order")
+    ap.add_argument("--latency-ms", type=float, default=1.0, help="One-way order entry/response latency in ms (RTT = 2x)")
+    ap.add_argument("--latency-list", type=str, default="", help="Comma-separated one-way latencies in ms for --sweep-r6-multi (e.g. '1,5,20,50')")
     ap.add_argument("--out-json", type=Path, default=Path("report.json"))
     args = ap.parse_args()
 
@@ -719,6 +721,7 @@ def main():
     if args.sweep_r6_multi:
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
         ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
+        lat_list = [float(x.strip()) for x in args.latency_list.split(",") if x.strip()] if args.latency_list.strip() else [float(args.latency_ms)]
         runs = []
         for idx, sym_u in enumerate(sym_list):
             ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
@@ -741,30 +744,36 @@ def main():
             rp_t = max(1, int(round(0.5e-4 * first_px / t_sz)))
             print(
                 f"=== R6 MULTI [{sym_u} / {ref_u}] files={len(f0_s)}/{len(f1_s) if f1_s else 0} "
-                f"px0={first_px:.6g} tick={t_sz:g} (ref={ref_t_sz:g}) lot={l_sz:g} qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t ===",
+                f"px0={first_px:.6g} tick={t_sz:g} (ref={ref_t_sz:g}) lot={l_sz:g} qty={o_qty:g} (~${o_qty*first_px:.2f}) rp={rp_t}t lats={lat_list} ===",
                 flush=True,
             )
-            r_one = run_one(
-                f0_s, f1_s, t_sz, l_sz, o_qty,
-                base_bp=16.0, skew_bp=0.5, floor_bp=16.0,
-                max_units=args.max_units, reprice_ticks=rp_t,
-                basis_tau_s=args.basis_tau, min_profit_bp=2.0,
-                floor_ratio=1.0,
-                lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
-                radar_on=False,
-                custom_label=f"R6_{sym_u}",
-                ref_tick_size=ref_t_sz,
-            )
-            r_one["symbol"] = sym_u
-            r_one["ref_symbol"] = ref_u
-            r_one["tick_size"] = t_sz
-            r_one["ref_tick_size"] = ref_t_sz
-            r_one["lot_size"] = l_sz
-            r_one["order_qty"] = o_qty
-            r_one["first_px"] = round(first_px, 6)
-            r_one["reprice_ticks"] = rp_t
-            r_one["num_npz_files"] = len(f0_s)
-            runs.append(r_one)
+            for lat_ms in lat_list:
+                lat_ns = int(round(lat_ms * 1_000_000))
+                lbl = f"R6_{sym_u}_lat{lat_ms:g}ms" if len(lat_list) > 1 else f"R6_{sym_u}"
+                r_one = run_one(
+                    f0_s, f1_s, t_sz, l_sz, o_qty,
+                    base_bp=16.0, skew_bp=0.5, floor_bp=16.0,
+                    max_units=args.max_units, reprice_ticks=rp_t,
+                    basis_tau_s=args.basis_tau, latency_ns=lat_ns,
+                    min_profit_bp=2.0,
+                    floor_ratio=1.0,
+                    lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
+                    radar_on=False,
+                    custom_label=lbl,
+                    ref_tick_size=ref_t_sz,
+                )
+                r_one["symbol"] = sym_u
+                r_one["ref_symbol"] = ref_u
+                r_one["tick_size"] = t_sz
+                r_one["ref_tick_size"] = ref_t_sz
+                r_one["lot_size"] = l_sz
+                r_one["order_qty"] = o_qty
+                r_one["first_px"] = round(first_px, 6)
+                r_one["reprice_ticks"] = rp_t
+                r_one["num_npz_files"] = len(f0_s)
+                r_one["one_way_latency_ms"] = lat_ms
+                r_one["rtt_latency_ms"] = round(2.0 * lat_ms, 3)
+                runs.append(r_one)
         report = {
             "status": "complete",
             "mode": "sweep_r6_multi",
@@ -773,6 +782,7 @@ def main():
                 "ref_symbols": ref_list,
                 "max_units": args.max_units,
                 "basis_tau_s": args.basis_tau,
+                "latency_ms_list": lat_list,
                 "r6_params": {"base_bp": 16.0, "floor_bp": 16.0, "skew_bp": 0.5, "min_profit_bp": 2.0, "decay_s": 1800.0, "max_hold_s": 14400.0, "mae_bp": 200.0},
             },
             "runs": runs,
