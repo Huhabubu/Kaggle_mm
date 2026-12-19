@@ -1,0 +1,152 @@
+name: Audit USDT gap versus individual fills
+on:
+  push:
+    branches: ["analysis/usdt-gap-fill-audit-20261219"]
+    paths: [".github/workflows/usdt-fill-audit.yml", "10_wide_quote_mm/audit_usdt_fills.py"]
+permissions:
+  contents: read
+concurrency:
+  group: usdt-fill-audit
+  cancel-in-progress: false
+env:
+  DATASET_NAME: tokyo-l2-usdc-npz
+  NOTEBOOK_NAME: usdt-gap-fill-audit-20261219
+  JOB_TIMEOUT_MIN: "90"
+jobs:
+  run:
+    if: github.ref == 'refs/heads/analysis/usdt-gap-fill-audit-20261219'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -q kaggle six
+      - name: Configure Kaggle auth (engine=kaggle, token never printed)
+        env:
+          KAGGLE_SECRET: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$KAGGLE_SECRET" ]] || { echo "::error::Missing GitHub Secret KAGGLE_API_TOKEN"; exit 2; }
+          umask 077
+          mkdir -p ~/.kaggle
+          if [[ "$KAGGLE_SECRET" == \{* ]]; then
+            printf '%s' "$KAGGLE_SECRET" > ~/.kaggle/kaggle.json
+            echo "auth_mode=kaggle.json"
+          else
+            printf '%s' "$KAGGLE_SECRET" > ~/.kaggle/access_token
+            echo "KAGGLE_API_TOKEN=$KAGGLE_SECRET" >> "$GITHUB_ENV"
+            echo "auth_mode=api_token"
+          fi
+
+      - name: Resolve Kaggle owner & sync Private Kaggle Dataset (engine=kaggle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          kaggle kernels list --mine --csv --page-size 100 > "$RUNNER_TEMP/kernels.csv"
+          kaggle datasets list --mine --csv --page-size 100 > "$RUNNER_TEMP/datasets.csv"
+          python - "$RUNNER_TEMP/kernels.csv" "$RUNNER_TEMP/datasets.csv" > "$RUNNER_TEMP/kaggle.env" <<'PY'
+          import csv, os, sys
+          krows = list(csv.DictReader(open(sys.argv[1], encoding="utf-8")))
+          drows = list(csv.DictReader(open(sys.argv[2], encoding="utf-8")))
+          krefs = [r.get("ref", "").strip("/").removeprefix("code/") for r in krows]
+          krefs = [r for r in krefs if r.count("/") == 1]
+          drefs = [r.get("ref", "").strip("/") for r in drows if r.get("ref", "").count("/") == 1]
+          owners = sorted({r.split("/")[0] for r in (krefs + drefs)})
+          if len(owners) != 1:
+              sys.exit(f"cannot infer unique Kaggle owner: {owners}")
+          owner = owners[0]
+          ds_id = f"{owner}/{os.environ['DATASET_NAME']}"
+          nb_id = f"{owner}/{os.environ['NOTEBOOK_NAME']}"
+          print(f"KAGGLE_OWNER={owner}")
+          print(f"KAGGLE_DATASET_ID={ds_id}")
+          print(f"KAGGLE_DATASET_EXISTS={1 if ds_id in drefs else 0}")
+          print(f"KAGGLE_SLUG={nb_id}")
+          print(f"KAGGLE_NB_EXISTS={1 if nb_id in krefs else 0}")
+          PY
+          cat "$RUNNER_TEMP/kaggle.env" | tee -a "$GITHUB_ENV"
+          set -a; source "$RUNNER_TEMP/kaggle.env"; set +a
+
+          test "$KAGGLE_DATASET_EXISTS" = 1
+      - name: Build, push, and poll Private Kaggle Notebook (engine=kaggle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$KAGGLE_NB_EXISTS" == "1" ]]; then
+            mkdir -p "$RUNNER_TEMP/old_nb"
+            kaggle kernels pull "$KAGGLE_SLUG" -p "$RUNNER_TEMP/old_nb" -m
+            python - "$RUNNER_TEMP/old_nb/kernel-metadata.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          if m.get("is_private") is not True:
+              sys.exit("existing notebook is not private - refusing")
+          PY
+          fi
+
+          STRAT_ARGS="--npz-dir __DATASET_DIR__ --symbol 1000PEPEUSDC,BIOUSDC,ETHFIUSDC,TRXUSDC,WLFIUSDC,CRVUSDC --workers 3 --out-json /kaggle/working/report.json"
+          python tools/kaggle_launcher.py \
+            --nb-dir "$RUNNER_TEMP/nb" \
+            --repo . \
+            --strategy-dir "10_wide_quote_mm" \
+            --entry "audit_usdt_fills.py" \
+            --kernel-id "$KAGGLE_SLUG" \
+            --dataset-id "$KAGGLE_DATASET_ID" \
+            --git-sha "$GITHUB_SHA" \
+            --strategy-args "$STRAT_ARGS"
+
+          kaggle kernels push -p "$RUNNER_TEMP/nb" 2>&1 | tee "$RUNNER_TEMP/push.txt"
+          grep -qi "successfully pushed" "$RUNNER_TEMP/push.txt"
+          PUSHED_AT=$(date -u +%s)
+
+          deadline=$(( PUSHED_AT + JOB_TIMEOUT_MIN * 60 ))
+          seen_active=0; final=""
+          while (( $(date -u +%s) < deadline )); do
+            s="$(kaggle kernels status "$KAGGLE_SLUG" 2>&1 | tr 'A-Z' 'a-z')"
+            echo "$(date -u +%H:%M:%S) $s"
+            if [[ "$s" == *queued* || "$s" == *running* ]]; then seen_active=1; fi
+            if [[ "$s" == *complete* || "$s" == *error* || "$s" == *cancel* ]]; then
+              if (( seen_active )) || (( $(date -u +%s) - PUSHED_AT > 180 )); then final="$s"; break; fi
+            fi
+            sleep 15
+          done
+          echo "KAGGLE_FINAL=${final:-timeout}" >> "$GITHUB_ENV"
+
+          mkdir -p backtest_out
+          kaggle kernels output "$KAGGLE_SLUG" -p backtest_out 2>&1 | tail -n 20
+          find backtest_out -type f \( -name '*.npz' -o -name '*.zst' -o -name '*.csv' -o -name '*.ipynb' \) -delete
+          [[ "$final" == *complete* ]]
+
+      - name: Secret scan & summary
+        if: always()
+        env:
+          KAGGLE_SECRET: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p backtest_out
+          if grep -rIlE 'BEGIN (RSA )?PRIVATE KEY|"private_key"|"refresh_token"' backtest_out >/dev/null 2>&1; then
+            echo "::error::credential material detected in outputs"; rm -rf backtest_out; exit 2
+          fi
+          for sec in "$KAGGLE_SECRET"; do
+            if [[ -n "$sec" ]] && grep -rIlF "$sec" backtest_out >/dev/null 2>&1; then
+              echo "::error::secret value detected in outputs"; rm -rf backtest_out; exit 2
+            fi
+          done
+          [[ -f backtest_out/job_status.json ]] && cat backtest_out/job_status.json
+          [[ -f backtest_out/run.log ]] && tail -n 80 backtest_out/run.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: l2-bt-10_wide_quote_mm-usdt-gap-audit-${{ github.run_id }}
+          path: |
+            backtest_out/report.json
+            backtest_out/job_status.json
+            backtest_out/job_manifest.json
+            backtest_out/run.log
+          retention-days: 30
+          if-no-files-found: warn
