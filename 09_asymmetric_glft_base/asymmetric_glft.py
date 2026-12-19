@@ -55,6 +55,25 @@ def push_depth(ring, idx, filled, counts, depth_bin):
 
 
 @njit(cache=False)
+def push_depth_z(ring, idx, filled, counts, depth_bin):
+    """0-indexed rolling cumulative counts[j] = #{steps: depth >= j} for j >= 0; depth_bin == -1 means no hit."""
+    n = ring.shape[0]
+    d = max(-1, min(depth_bin, counts.shape[0] - 1))
+    if filled == n:
+        old = ring[idx]
+        if old >= 0:
+            for j in range(0, old + 1):
+                counts[j] -= 1
+    else:
+        filled += 1
+    ring[idx] = d
+    if d >= 0:
+        for j in range(0, d + 1):
+            counts[j] += 1
+    return (idx + 1) % n, filled
+
+
+@njit(cache=False)
 def push_mid_change(ring, idx, filled, s1, s2, dx):
     """Causal rolling sum & sum-of-squares of per-step mid-price changes (in ticks)."""
     n = ring.shape[0]
@@ -81,14 +100,15 @@ def compute_sigma(filled, s1, s2, step_s):
 
 
 @njit(cache=False)
-def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bins=3, equal_weight=False):
+def fit_side_intensity(counts, n_steps, step_s, grid_ticks, min_count=10, min_bins=3, equal_weight=False, include_zero=False):
     """Fit one side's lambda(d) = A * exp(-k * d) via Poisson hazard inversion (WLS w=c_j or equal-weight OLS)."""
     if n_steps <= 0 or step_s <= 0.0 or grid_ticks <= 0.0:
         return 0.0, 0.0, 0.0, False
     sw = sx = sy = sxx = sxy = 0.0
     m = 0
     max_x = 0.0
-    for j in range(1, counts.shape[0]):
+    start_j = 0 if include_zero else 1
+    for j in range(start_j, counts.shape[0]):
         c = counts[j]
         if c < min_count:
             break
@@ -191,6 +211,7 @@ def run_asymmetric_glft_hbt(
     grid_ticks=2.0,            # depth bin width in ticks
     max_bins=500,
     min_count=10,
+    min_bins=3,
     allow_inside=True,
     min_half_ticks=1.0,
     recorder=None,
@@ -204,6 +225,7 @@ def run_asymmetric_glft_hbt(
     equal_weight=False,        # False = original WLS (w=c_j); True = equal-weight OLS (w=1)
     warmup_steps=6000,         # start fitting once >= warmup_steps (growing window up to window_steps)
     fit_from_touch=False,      # True => measure trade penetration strictly outward from bid/ask touch anchor
+    include_zero=False,        # True => include 0-tick (exact touch hit) as the first regression point (x=0)
 ):
     """Standard hftbacktest==2.4.4 @njit loop for single/dual-asset asymmetric-intensity GLFT."""
     step_s = step_ns * 1e-9
@@ -211,9 +233,10 @@ def run_asymmetric_glft_hbt(
     sub_per_fit = max(1, int(round(fit_step_ns / step_ns)))
     eff_warmup = warmup_steps if warmup_steps < window_steps else window_steps
     dx_ring = np.zeros(window_steps, np.float64)
-    bid_ring = np.zeros(window_steps, np.int32)
-    ask_ring = np.zeros(window_steps, np.int32)
-    pool_ring = np.zeros(window_steps, np.int32)
+    init_val = -1 if include_zero else 0
+    bid_ring = np.full(window_steps, init_val, np.int32)
+    ask_ring = np.full(window_steps, init_val, np.int32)
+    pool_ring = np.full(window_steps, init_val, np.int32)
     bid_cnt = np.zeros(max_bins + 1, np.int64)
     ask_cnt = np.zeros(max_bins + 1, np.int64)
     pool_cnt = np.zeros(max_bins + 1, np.int64)
@@ -235,8 +258,8 @@ def run_asymmetric_glft_hbt(
     oid = 1
     sub_step = 0
     step = 0
-    bucket_sell_pen = 0.0
-    bucket_buy_pen = 0.0
+    bucket_sell_pen = -1e18
+    bucket_buy_pen = -1e18
     n_submits = 0
     n_cancels = 0
     max_abs_pos = 0.0
@@ -326,14 +349,22 @@ def run_asymmetric_glft_hbt(
             prev_bid_anchor = ba_cand if ba_cand < float(bb) else float(bb)
             prev_ask_anchor = aa_cand if aa_cand > float(ba) else float(ba)
 
-            b_bin = int(math.floor(bucket_sell_pen / grid_ticks))
-            a_bin = int(math.floor(bucket_buy_pen / grid_ticks))
-            p_bin = b_bin if b_bin >= a_bin else a_bin
-            b_i, b_n = push_depth(bid_ring, b_i, b_n, bid_cnt, b_bin)
-            a_i, a_n = push_depth(ask_ring, a_i, a_n, ask_cnt, a_bin)
-            p_i, p_n = push_depth(pool_ring, p_i, p_n, pool_cnt, p_bin)
-            bucket_sell_pen = 0.0
-            bucket_buy_pen = 0.0
+            if include_zero:
+                b_bin = int(math.floor((bucket_sell_pen + 1e-9) / grid_ticks)) if bucket_sell_pen >= -1e-9 else -1
+                a_bin = int(math.floor((bucket_buy_pen + 1e-9) / grid_ticks)) if bucket_buy_pen >= -1e-9 else -1
+                p_bin = b_bin if b_bin >= a_bin else a_bin
+                b_i, b_n = push_depth_z(bid_ring, b_i, b_n, bid_cnt, b_bin)
+                a_i, a_n = push_depth_z(ask_ring, a_i, a_n, ask_cnt, a_bin)
+                p_i, p_n = push_depth_z(pool_ring, p_i, p_n, pool_cnt, p_bin)
+            else:
+                b_bin = int(math.floor(bucket_sell_pen / grid_ticks)) if bucket_sell_pen > 0.0 else 0
+                a_bin = int(math.floor(bucket_buy_pen / grid_ticks)) if bucket_buy_pen > 0.0 else 0
+                p_bin = b_bin if b_bin >= a_bin else a_bin
+                b_i, b_n = push_depth(bid_ring, b_i, b_n, bid_cnt, b_bin)
+                a_i, a_n = push_depth(ask_ring, a_i, a_n, ask_cnt, a_bin)
+                p_i, p_n = push_depth(pool_ring, p_i, p_n, pool_cnt, p_bin)
+            bucket_sell_pen = -1e18
+            bucket_buy_pen = -1e18
             step += 1
 
             if recorder is not None and record_every > 0 and step % record_every == 0:
@@ -342,15 +373,15 @@ def run_asymmetric_glft_hbt(
             if step >= eff_warmup and (step - eff_warmup) % refit_every == 0:
                 n_fit_attempts += 1
                 sig = compute_sigma(dx_n, dx_s1, dx_s2, fit_step_s)
-                ab, kb, mdb, okb = fit_side_intensity(bid_cnt, b_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
-                aa, ka, mda, oka = fit_side_intensity(ask_cnt, a_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
+                ab, kb, mdb, okb = fit_side_intensity(bid_cnt, b_n, fit_step_s, grid_ticks, min_count, min_bins, equal_weight, include_zero)
+                aa, ka, mda, oka = fit_side_intensity(ask_cnt, a_n, fit_step_s, grid_ticks, min_count, min_bins, equal_weight, include_zero)
                 sum_maxd_b += mdb
                 sum_maxd_a += mda
                 used_fb = False
                 if okb and oka:
                     n_fit_both_ok += 1
                 else:
-                    ap, kp, _, okp = fit_side_intensity(pool_cnt, p_n, fit_step_s, grid_ticks, min_count, 3, equal_weight)
+                    ap, kp, _, okp = fit_side_intensity(pool_cnt, p_n, fit_step_s, grid_ticks, min_count, min_bins, equal_weight, include_zero)
                     if okp:
                         used_fb = True
                         if not okb:
@@ -621,8 +652,11 @@ def run_backtest_from_npz(
     window_steps=6000,
     warmup_steps=6000,
     max_bins=500,
+    min_count=10,
+    min_bins=3,
     equal_weight=False,
     fit_from_touch=False,
+    include_zero=False,
 ):
     """One-call Kaggle / offline backtest helper for converted hftbacktest `.npz` files."""
     if not HAS_HBT:
@@ -675,8 +709,11 @@ def run_backtest_from_npz(
         window_steps=int(window_steps),
         warmup_steps=int(warmup_steps),
         max_bins=int(max_bins),
+        min_count=int(min_count),
+        min_bins=int(min_bins),
         equal_weight=bool(equal_weight),
         fit_from_touch=bool(fit_from_touch),
+        include_zero=bool(include_zero),
     )
     hbt.close()
 
@@ -803,9 +840,13 @@ def _cli():
     ap.add_argument("--warmup-steps", type=int, default=6000, help="Warmup before starting refits (100ms steps)")
     ap.add_argument("--equal-weight", action="store_true", help="Use equal-weight OLS (w=1) instead of WLS (w=c_j)")
     ap.add_argument("--fit-from-touch", action="store_true", help="Measure trade penetration strictly outward from bid/ask touch anchor")
+    ap.add_argument("--include-zero", action="store_true", help="Include 0-tick touch hits as first regression point")
+    ap.add_argument("--min-count", type=int, default=10, help="Min hits per depth bin to include in regression")
+    ap.add_argument("--min-bins", type=int, default=3, help="Min depth bins required for valid regression")
     ap.add_argument("--sweep-fit-ab", action="store_true", help="Run pure-GLFT A/B (10m WLS vs 2h OLS across gamma_usdc) on comma-separated symbols")
     ap.add_argument("--sweep-touch-ab", action="store_true", help="Single-factor test on frozen B1 (2h OLS, g=1): C1 no-inside vs C2 quote-from-touch")
     ap.add_argument("--sweep-fit-touch", action="store_true", help="Single-factor test: add fit_from_touch on top of 2h OLS, g=1, quote_from_touch")
+    ap.add_argument("--sweep-fit-touch-relaxed", action="store_true", help="Test relaxed thresholds (0-tick included, min_bins=2, min_count=3) on fit_from_touch")
     ap.add_argument("--maker-fee", type=float, default=0.0)
     ap.add_argument("--taker-fee", type=float, default=0.0005)
     ap.add_argument("--latency-ms", type=float, default=1.0)
@@ -832,7 +873,7 @@ def _cli():
         print(f"SLIM ASYMMETRIC GLFT OK | HAS_HBT={HAS_HBT} | HYPE q=0: db={hb2:.2f}t, da={ha2:.2f}t")
         return
 
-    if args.sweep_fit_ab or args.sweep_touch_ab or args.sweep_fit_touch:
+    if args.sweep_fit_ab or args.sweep_touch_ab or args.sweep_fit_touch or args.sweep_fit_touch_relaxed:
         import time
         LOT_SPECS = {
             "1000PEPEUSDC": 1.0, "ETHFIUSDC": 0.1, "CRVUSDC": 0.1,
@@ -843,22 +884,26 @@ def _cli():
         }
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
         ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
-        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc, allow_inside, quote_from_touch, fit_from_touch)
-        if args.sweep_fit_touch:
+        # (arm_name, window_steps, warmup_steps, equal_weight, gamma_usdc, allow_inside, quote_from_touch, fit_from_touch, min_count, min_bins, include_zero)
+        if args.sweep_fit_touch_relaxed:
             arms = [
-                ("fit_from_touch", 72000, 6000, True, 1.0, False, True, True),
+                ("fit_touch_relaxed", 72000, 6000, True, 1.0, False, True, True, 3, 2, True),
+            ]
+        elif args.sweep_fit_touch:
+            arms = [
+                ("fit_from_touch", 72000, 6000, True, 1.0, False, True, True, 10, 3, False),
             ]
         elif args.sweep_touch_ab:
             arms = [
-                ("C1_no_inside",       72000, 6000, True, 1.0, False, False, False),
-                ("C2_quote_from_touch", 72000, 6000, True, 1.0, False, True,  False),
+                ("C1_no_inside",       72000, 6000, True, 1.0, False, False, False, 10, 3, False),
+                ("C2_quote_from_touch", 72000, 6000, True, 1.0, False, True,  False, 10, 3, False),
             ]
         else:
             arms = [
-                ("A_10m_WLS_g10",  6000,  6000, False, 10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch),
-                ("B1_2h_OLS_g1",  72000,  6000, True,   1.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch),
-                ("B2_2h_OLS_g5",  72000,  6000, True,   5.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch),
-                ("B3_2h_OLS_g10", 72000,  6000, True,  10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch),
+                ("A_10m_WLS_g10",  6000,  6000, False, 10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
+                ("B1_2h_OLS_g1",  72000,  6000, True,   1.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
+                ("B2_2h_OLS_g5",  72000,  6000, True,   5.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
+                ("B3_2h_OLS_g10", 72000,  6000, True,  10.0, not args.no_inside, args.quote_from_touch, args.fit_from_touch, args.min_count, args.min_bins, args.include_zero),
             ]
         all_runs = []
         for idx, sym_u in enumerate(sym_list):
@@ -884,13 +929,14 @@ def _cli():
                 f"qty={o_qty:g} (~${notional:.2f}) grid={grid_t:.3f}t ({grid_t*tick_bp:.2f}bp) ===",
                 flush=True,
             )
-            for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch, f_touch in arms:
+            for arm_name, w_steps, wu_steps, eq_w, g_usdc, allow_in, q_touch, f_touch, m_cnt, m_bins, inc_z in arms:
                 t0 = time.time()
                 g_tick = float(gamma_from_usdc(g_usdc, notional, t_sz, first_px))
                 res = run_backtest_from_npz(
                     npz_paths=f0, tick_size=t_sz, lot_size=l_sz, order_qty=o_qty,
                     gamma=g_tick, max_units=args.max_units,
                     grid_ticks=grid_t, max_bins=100,
+                    min_count=m_cnt, min_bins=m_bins,
                     maker_fee=args.maker_fee, taker_fee=args.taker_fee,
                     latency_ns=int(args.latency_ms * 1_000_000),
                     allow_inside=allow_in,
@@ -899,7 +945,7 @@ def _cli():
                     basis_tau_s=args.basis_tau, step_ms=args.step_ms,
                     quote_from_touch=q_touch, reprice_ticks=args.reprice_ticks,
                     window_steps=w_steps, warmup_steps=wu_steps, equal_weight=eq_w,
-                    fit_from_touch=f_touch,
+                    fit_from_touch=f_touch, include_zero=inc_z,
                 )
                 stats_obj = res.pop("stats", None)
                 rec = res.pop("record", None)
@@ -1009,6 +1055,10 @@ def _cli():
         window_steps=args.window_steps,
         warmup_steps=args.warmup_steps,
         equal_weight=args.equal_weight,
+        min_count=args.min_count,
+        min_bins=args.min_bins,
+        fit_from_touch=args.fit_from_touch,
+        include_zero=args.include_zero,
     )
     stats_obj = res.pop("stats", None)
     rec = res.pop("record", None)
