@@ -1601,17 +1601,28 @@ def main():
     if args.sweep_thesis_clean:
         sym_list = [s.strip().upper() for s in args.symbol.split(",") if s.strip()]
         ref_list = [s.strip().upper() for s in args.ref_symbol.split(",") if s.strip()] if args.ref_symbol.strip() else []
-        lat_ns = int(round(float(args.latency_ms) * 1_000_000))
+        extra_lats = [float(x.strip()) for x in args.latency_list.split(",") if x.strip()] if args.latency_list.strip() else []
+        base_lat = float(args.latency_ms)
         # Strict single-variable symmetric grid (all 100ms-locked R6 cadence + USDT fair anchor)
-        # (arm_name, base_bp, shield_on, z_thresh)
-        arms = [
-            ("C0_16_R6_base",      16.0, False, 1.645),
-            ("C1_16_shield_1.65",  16.0, True,  1.645),
-            ("C2_16_shield_3.0",   16.0, True,  3.000),
-            ("C3_10_base",         10.0, False, 1.645),
-            ("C4_10_shield_1.65",  10.0, True,  1.645),
-            ("C5_10_shield_3.0",   10.0, True,  3.000),
-        ]
+        # (arm_name, base_bp, shield_on, z_thresh, one_way_lat_ms)
+        if extra_lats:
+            arms = [
+                ("C0_16_R6_base",      16.0, False, 1.645, base_lat),
+                ("C3_10_base",         10.0, False, 1.645, base_lat),
+                ("C4_10_shield_1.65",  10.0, True,  1.645, base_lat),
+            ]
+            for lm in extra_lats:
+                if abs(lm - base_lat) > 1e-6:
+                    arms.append((f"C4_10_shield_lat{lm:g}ms", 10.0, True, 1.645, lm))
+        else:
+            arms = [
+                ("C0_16_R6_base",      16.0, False, 1.645, base_lat),
+                ("C1_16_shield_1.65",  16.0, True,  1.645, base_lat),
+                ("C2_16_shield_3.0",   16.0, True,  3.000, base_lat),
+                ("C3_10_base",         10.0, False, 1.645, base_lat),
+                ("C4_10_shield_1.65",  10.0, True,  1.645, base_lat),
+                ("C5_10_shield_3.0",   10.0, True,  3.000, base_lat),
+            ]
         runs = []
         for idx, sym_u in enumerate(sym_list):
             ref_u = ref_list[idx] if idx < len(ref_list) else (sym_u[:-4] + "USDT" if sym_u.endswith("USDC") else "")
@@ -1633,13 +1644,14 @@ def main():
                 f"px={first_px:.6g} tick={t_sz:g} (1t={t_sz/first_px*1e4:.2f}bp) qty={o_qty:g} rp_t={rp_t} ===",
                 flush=True,
             )
-            for arm_name, b_bp, sh_on, z_thr in arms:
+            for arm_name, b_bp, sh_on, z_thr, lat_ms in arms:
                 lbl = f"{sym_u}_{arm_name}"
+                lat_ns_arm = int(round(float(lat_ms) * 1_000_000))
                 r_one = run_one_shield(
                     f0_s, f1_s, t_sz, l_sz, o_qty,
                     base_bp=b_bp, skew_bp=0.5, floor_bp=b_bp,
                     max_units=args.max_units, reprice_ticks=rp_t,
-                    basis_tau_s=args.basis_tau, latency_ns=lat_ns,
+                    basis_tau_s=args.basis_tau, latency_ns=lat_ns_arm,
                     min_profit_bp=2.0,
                     lock_decay_start_s=1800.0, lock_max_hold_s=14400.0, lock_mae_bp=200.0,
                     anchor_mode=1, shield_on=sh_on,
@@ -1657,7 +1669,8 @@ def main():
                 r_one["first_px"] = round(first_px, 6)
                 r_one["reprice_ticks"] = rp_t
                 r_one["num_npz_files"] = len(f0_s)
-                r_one["one_way_latency_ms"] = float(args.latency_ms)
+                r_one["one_way_latency_ms"] = float(lat_ms)
+                r_one["rtt_latency_ms"] = round(2.0 * float(lat_ms), 3)
                 runs.append(r_one)
         report = {
             "status": "complete",
@@ -1667,7 +1680,8 @@ def main():
                 "ref_symbols": ref_list,
                 "max_units": args.max_units,
                 "basis_tau_s": args.basis_tau,
-                "latency_ms": float(args.latency_ms),
+                "latency_ms": base_lat,
+                "extra_latencies_ms": extra_lats,
                 "timer_only_reconcile": True,
                 "arms": [a[0] for a in arms],
             },
